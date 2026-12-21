@@ -51,7 +51,8 @@ public class HttpRequest {
         this.RawTarget   = ""
         this.HttpVersion = ""
         this.Headers     = new Map<string, string>()
-        this.Query       = new Map<string, string>()
+        // v0.33.0: small table — most requests carry no query string.
+        @c { self->Query = amalgame_nh_small_map(4); }
         this.Body        = ""
         this.RemoteAddr  = ""
         this.IsSecure    = false
@@ -64,7 +65,16 @@ public class HttpRequest {
 
     // Get a header value (case-insensitive lookup).
     public string Header(string name) {
-        let key: string = String_ToLower(name)
+        // v0.33.0: callers almost always pass an already-lowercase
+        // ASCII name ("cookie", "content-type"); skip the copy then.
+        var key: string = name
+        var plain: bool = true
+        @c {
+            for (const unsigned char* p = (const unsigned char*) name; p && *p; p++) {
+                if ((*p >= 'A' && *p <= 'Z') || *p >= 0x80) { plain = false; break; }
+            }
+        }
+        if (!plain) { key = String_ToLower(name) }
         if (this.Headers.Has(key)) { return this.Headers.Get(key) }
         return ""
     }
@@ -129,6 +139,9 @@ public class HttpRequest {
     // string) — the AM convention. Hex digits are compared as strings
     // since we don't have a string→int codepoint helper at AM level.
     public static string UrlDecode(string s) {
+        // v0.33.0: nothing to decode (the usual path / key / value) →
+        // return s as is. The loop below allocates per character.
+        if (!String_Contains(s, "%") && !String_Contains(s, "+")) { return s }
         var out: string = ""
         let n: int = String_Length(s)
         var i: int = 0

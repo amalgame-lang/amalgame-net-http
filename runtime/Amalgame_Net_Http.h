@@ -2212,6 +2212,10 @@ static inline i64 Amalgame_Net_Http_H2_Available(void) {
 
 #define AMALGAME_H1_MAX_HEADERS 64
 #define AMALGAME_H1_RECV_BUF    65536
+/* v0.33.0: first read goes to a stack buffer of this size (see parse_request). */
+#ifndef AMALGAME_H1_FIRST_BUF
+#define AMALGAME_H1_FIRST_BUF   4096
+#endif
 /* v0.29.6: body-spool buffers, heap-allocated — see parse_request. */
 #define AMALGAME_H1_SPOOL_BUF   65536
 #define AMALGAME_H1_SPOOL_PATH  4096
@@ -2564,22 +2568,41 @@ static inline int amalgame_h1_framing_ok(const AmalgameH1Header* headers, int co
 }
 
 static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
-    char* buf = (char*)GC_MALLOC_ATOMIC(AMALGAME_H1_RECV_BUF + 1);
+    /* v0.33.0: read into a 4 KiB buffer on the stack first and move to a
+     * 64 KiB heap buffer only when the request line + headers do not fit.
+     * Allocating 64 KiB per request was ~94 % of the bytes a request
+     * allocated: the GC collected every few hundred requests. 4 KiB +
+     * this frame stay well inside a 64 KiB fiber stack (see the spool
+     * buffer note below). Nothing points into buf after return: method,
+     * target, headers, body and pending bytes are all copied out. */
+    char sbuf[AMALGAME_H1_FIRST_BUF + 1];
+    char* buf = sbuf;
+    int cap = AMALGAME_H1_FIRST_BUF;
     int total = 0;
     char* eoh = NULL;
     i64 hdr_to_ms = amalgame_h1_async_header_timeout_ms(c);
-    while (total < AMALGAME_H1_RECV_BUF) {
+    for (;;) {
+        if (total == cap) {
+            if (cap >= AMALGAME_H1_RECV_BUF) break;      /* headers > 64 KB */
+            char* big = (char*)GC_MALLOC_ATOMIC(AMALGAME_H1_RECV_BUF + 1);
+            if (!big) return -1;
+            memcpy(big, buf, (size_t)total);
+            buf = big;
+            cap = AMALGAME_H1_RECV_BUF;
+        }
         ssize_t n = amalgame_h1_recv_into(c, buf + total,
-                                          AMALGAME_H1_RECV_BUF - total,
+                                          cap - total,
                                           hdr_to_ms);
         if (n < 0) return -1;
         if (n == 0) {
             if (total == 0) return 0;
             return -1;  /* connection closed mid-request */
         }
+        /* resume the search 3 bytes back: "\r\n\r\n" may straddle reads */
+        int from = total > 3 ? total - 3 : 0;
         total += (int)n;
         buf[total] = 0;
-        eoh = strstr(buf, "\r\n\r\n");
+        eoh = strstr(buf + from, "\r\n\r\n");
         if (eoh) break;
     }
     if (!eoh) return -1;          /* request line + headers > 64 KB */
@@ -5871,5 +5894,73 @@ static inline i64 Amalgame_Net_Http_Wss_ServeMt(i64 port,
 }
 
 #endif /* AMALGAME_HAS_OPENSSL */
+
+
+/* ── v0.33.0: per-request allocation helpers ─────────────────────────
+ * Additive only (new static functions; no existing declaration
+ * changes), so precompiled package objects stay compatible.
+ *
+ * amalgame_nh_small_map(cap): an empty Map with `cap` slots instead
+ * of the default 16. Request query maps and response header maps
+ * usually hold a handful of entries; the default table costs 384 B
+ * per map per request. The Map code is capacity-agnostic (it hashes
+ * modulo `capacity` and doubles on load), so any cap >= 1 is valid. */
+#ifdef AMALGAME_COLLECTIONS_H  /* needs the Map runtime (always present in generated code) */
+static AmalgameMap* amalgame_nh_small_map(int cap) {
+    if (cap < 1) cap = 1;
+    AmalgameMap* m = (AmalgameMap*) GC_MALLOC(sizeof(AmalgameMap));
+    m->capacity   = cap;
+    m->size       = 0;
+    m->tombstones = 0;
+    m->entries    = (AmalgameMapEntry*) GC_MALLOC(sizeof(AmalgameMapEntry) * (size_t) cap);
+    memset(m->entries, 0, sizeof(AmalgameMapEntry) * (size_t) cap);
+    return m;
+}
+
+/* amalgame_nh_header_block(headers, default_ct): the "Name: Value\r\n"
+ * block for a response, in one allocation. Same output as the former
+ * pure-AM loop: optional default Content-Type line first (only when
+ * neither "Content-Type" nor "content-type" is set), then every live
+ * entry in table order, skipping Content-Length / Connection
+ * (case-insensitive) which the C runtime writes itself. */
+static code_string amalgame_nh_header_block(AmalgameMap* m, code_string default_ct) {
+    size_t need = 1;
+    int add_ct = default_ct && *default_ct
+        && !AmalgameMap_has(m, "Content-Type") && !AmalgameMap_has(m, "content-type");
+    if (add_ct) need += 14 + strlen(default_ct) + 2;
+    if (m) {
+        for (int i = 0; i < m->capacity; i++) {
+            AmalgameMapEntry* e = &m->entries[i];
+            if (e->used != AMMAP_OCCUPIED || !e->key) continue;
+            need += strlen(e->key) + 2 + (e->value ? strlen((const char*) e->value) : 0) + 2;
+        }
+    }
+    char* out = (char*) GC_MALLOC_ATOMIC(need);
+    char* p = out;
+    if (add_ct) {
+        size_t n = strlen(default_ct);
+        memcpy(p, "Content-Type: ", 14); p += 14;
+        memcpy(p, default_ct, n); p += n;
+        *p++ = '\r'; *p++ = '\n';
+    }
+    if (m) {
+        for (int i = 0; i < m->capacity; i++) {
+            AmalgameMapEntry* e = &m->entries[i];
+            if (e->used != AMMAP_OCCUPIED || !e->key) continue;
+            if (strcasecmp(e->key, "content-length") == 0) continue;
+            if (strcasecmp(e->key, "connection") == 0) continue;
+            size_t kn = strlen(e->key);
+            const char* v = e->value ? (const char*) e->value : "";
+            size_t vn = strlen(v);
+            memcpy(p, e->key, kn); p += kn;
+            *p++ = ':'; *p++ = ' ';
+            memcpy(p, v, vn); p += vn;
+            *p++ = '\r'; *p++ = '\n';
+        }
+    }
+    *p = '\0';
+    return (code_string) out;
+}
+#endif /* AMALGAME_COLLECTIONS_H */
 
 #endif /* AMALGAME_NET_HTTP_H */

@@ -46,10 +46,13 @@ public class HttpResponse {
 
     public HttpResponse() {
         this.StatusCode = 200
-        this.Headers    = new Map<string, string>()
+        // v0.33.0: small table — responses set a handful of headers
+        // (the map still grows on demand).
+        @c { self->Headers = amalgame_nh_small_map(8); }
         this.BodyText   = ""
         this.FilePath   = ""
-        this.BodyBytes  = new List<int>()
+        // v0.33.0: 8-slot list — text responses never fill it.
+        @c { self->BodyBytes = AmalgameList_newWithCapacity(8); }
         this.HasBytes   = false
         this.RangeOff   = 0
         this.RangeLen   = 0
@@ -282,20 +285,8 @@ public class HttpResponse {
         // v0.15.0: byte-range file response (206) — stream a slice of
         // FilePath with the caller's headers (Content-Range etc.).
         if (this.HasRange) {
-            let crlfR: string = String_FromByte(13) + String_FromByte(10)
-            let keysR: List<string> = this.Headers.Keys()
-            let knR: int = keysR.Count()
             var headerBlockR: string = ""
-            if (!this.Headers.Has("Content-Type") && !this.Headers.Has("content-type")) {
-                headerBlockR = "Content-Type: application/octet-stream" + crlfR
-            }
-            for i in 0..knR {
-                let k: string = keysR.Get(i)
-                let kl: string = String_ToLower(k)
-                if (kl == "content-length") { continue }
-                if (kl == "connection") { continue }
-                headerBlockR = headerBlockR + k + ": " + this.Headers.Get(k) + crlfR
-            }
+            @c { headerBlockR = amalgame_nh_header_block(self->Headers, "application/octet-stream"); }
             @c {
                 AmalgameH1Conn* c = (AmalgameH1Conn*)(uintptr_t) conn;
                 if (c) {
@@ -315,20 +306,8 @@ public class HttpResponse {
         // explicit Content-Length, NUL-safe). Custom headers built the
         // same way as the text path below; framing headers skipped.
         if (this.HasBytes) {
-            let crlfB: string = String_FromByte(13) + String_FromByte(10)
-            let keysB: List<string> = this.Headers.Keys()
-            let knB: int = keysB.Count()
             var headerBlockB: string = ""
-            if (!this.Headers.Has("Content-Type") && !this.Headers.Has("content-type")) {
-                headerBlockB = "Content-Type: application/octet-stream" + crlfB
-            }
-            for i in 0..knB {
-                let k: string = keysB.Get(i)
-                let kl: string = String_ToLower(k)
-                if (kl == "content-length") { continue }
-                if (kl == "connection") { continue }
-                headerBlockB = headerBlockB + k + ": " + this.Headers.Get(k) + crlfB
-            }
+            @c { headerBlockB = amalgame_nh_header_block(self->Headers, "application/octet-stream"); }
             let blen: int = this.BodyBytes.Count()
             @c {
                 AmalgameH1Conn* c = (AmalgameH1Conn*)(uintptr_t) conn;
@@ -373,23 +352,12 @@ public class HttpResponse {
         // Build the headers block — every entry of this.Headers as
         // "Name: Value\r\n" lines. We MUST NOT include Content-Length
         // or Connection here; the C runtime adds those authoritatively.
-        let crlf: string = String_FromByte(13) + String_FromByte(10)
-        let keys: List<string> = this.Headers.Keys()
-        let kn: int = keys.Count()
-        var headerBlock: string = ""
         // Default Content-Type so plain `.New().Text("foo")` callers
-        // still get the right Content-Type when they didn't set one.
-        if (!this.Headers.Has("Content-Type") && !this.Headers.Has("content-type")) {
-            headerBlock = "Content-Type: text/plain; charset=utf-8" + crlf
-        }
-        for i in 0..kn {
-            let k: string = keys.Get(i)
-            // Skip framing headers the C runtime owns.
-            let kl: string = String_ToLower(k)
-            if (kl == "content-length") { continue }
-            if (kl == "connection") { continue }
-            headerBlock = headerBlock + k + ": " + this.Headers.Get(k) + crlf
-        }
+        // still get the right Content-Type when they didn't set one;
+        // framing headers the C runtime owns are skipped. v0.33.0: built
+        // in one allocation (amalgame_nh_header_block).
+        var headerBlock: string = ""
+        @c { headerBlock = amalgame_nh_header_block(self->Headers, "text/plain; charset=utf-8"); }
         @c {
             AmalgameH1Conn* c = (AmalgameH1Conn*)(uintptr_t) conn;
             if (c) {

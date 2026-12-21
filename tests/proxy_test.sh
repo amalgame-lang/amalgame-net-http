@@ -119,7 +119,7 @@ SRC="facade.am cookie.am http_request.am http_response.am http_parser.am http_se
 ext=""; for s in $SRC; do ext="$ext --external $PKG/$s"; done
 "$AMC" -o "$B/cli" "$PKG/tests/client_verify.am" $ext > "$B/amc.log" 2>&1 || { tail -5 "$B/amc.log"; exit 1; }
 gcc -O2 -I"$PKG/runtime" -I"$RT" -I"$ASYNC_RT" -I"$TLS_RT" "$B/cli.c" "$FACADE_O" \
-    -lgc -lm -lpthread -lssl -lcrypto -lnghttp2 -lcurl -lz -o "$B/cli" > "$B/cc.log" 2>&1 || { grep error "$B/cc.log" | head; exit 1; }
+    -lgc -lm -lpthread -lssl -lcrypto -lnghttp2 -lz -o "$B/cli" > "$B/cc.log" 2>&1 || { grep error "$B/cc.log" | head; exit 1; }
 
 FAILS=0
 check() { if [ "$1" = 0 ]; then echo "[PASS] $2"; else echo "[FAIL] $2"; FAILS=$((FAILS+1)); fi; }

@@ -147,7 +147,7 @@ build_test() {
     # OpenSSL-less builds (rare) can override via a -U define.
     cc_quiet 5 gcc -O2 -Iruntime -I"$RUNTIME_DIR" -I"$ASYNC_RUNTIME_DIR" -I"$TLS_RUNTIME_DIR" \
         "$out.c" "$BUILD_DIR/facade.o" \
-        -lgc -lm -lcurl -lz -lpthread -lssl -lcrypto -lnghttp2 -o "$out"
+        -lgc -lm -lz -lpthread -lssl -lcrypto -lnghttp2 -o "$out"
     [ -x "$out" ]
 }
 

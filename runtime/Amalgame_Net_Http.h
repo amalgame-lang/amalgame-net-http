@@ -60,6 +60,7 @@
 #else
   #include <sys/socket.h>
   #include <netinet/in.h>
+  #include <netinet/tcp.h>  /* v0.31.0: TCP_NODELAY on accepted conns */
   #include <arpa/inet.h>
   #include <netdb.h>        /* v0.23.0: getaddrinfo for the H2 client dial */
   #include <unistd.h>
@@ -454,6 +455,15 @@ static inline void amalgame_net_http_set_reuseport(int fd) {
 #else
     (void) fd;
 #endif
+}
+
+/* v0.31.0: TCP_NODELAY on every accepted HTTP/1.1 connection. A response
+ * leaves in more than one send (head, then body); with Nagle on, the
+ * second send waits for the ACK of the first, which the client delays
+ * (~40 ms on Linux) — every keep-alive request then costs ~40 ms. */
+static inline void amalgame_net_http_set_nodelay(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*) &one, sizeof(one));
 }
 
 /* Dual-stack listener (v0.21.0). An AF_INET6 socket with IPV6_V6ONLY=0
@@ -1349,6 +1359,7 @@ static inline AmalgameH2Conn* Amalgame_Net_Http_H2Server_Accept(
     struct sockaddr_in addr; socklen_t alen = sizeof(addr);
     int cfd = accept(s->fd, (struct sockaddr*)&addr, &alen);
     if (cfd < 0) return NULL;
+    amalgame_net_http_set_nodelay(cfd);
     return Amalgame_Net_Http_H2Conn_NewFromFd((i64)cfd);
 }
 
@@ -1804,6 +1815,7 @@ static inline AmalgameH2Conn* Amalgame_Net_Http_HttpsServer_Accept(
     struct sockaddr_in addr; socklen_t alen = sizeof(addr);
     int cfd = accept(s->fd, (struct sockaddr*)&addr, &alen);
     if (cfd < 0) return NULL;
+    amalgame_net_http_set_nodelay(cfd);
 
     SSL* ssl = SSL_new(s->ssl_ctx);
     if (!ssl) { close(cfd); return NULL; }
@@ -2773,6 +2785,7 @@ static inline AmalgameH1Conn* Amalgame_Net_Http_H1Server_Accept(
     struct sockaddr_storage ss; socklen_t alen = sizeof(ss);
     int cfd = accept(s->fd, (struct sockaddr*)&ss, &alen);
     if (cfd < 0) return NULL;
+    amalgame_net_http_set_nodelay(cfd);
     AmalgameH1Conn* c =
         (AmalgameH1Conn*)GC_MALLOC(sizeof(AmalgameH1Conn));
     memset(c, 0, sizeof(*c));
@@ -3642,6 +3655,7 @@ static inline AmalgameH1Conn* Amalgame_Net_Http_HttpsH1Server_Accept(
     struct sockaddr_storage addr; socklen_t alen = sizeof(addr);
     int cfd = accept(s->fd, (struct sockaddr*)&addr, &alen);
     if (cfd < 0) return NULL;
+    amalgame_net_http_set_nodelay(cfd);
     /* Bound the TLS handshake with a recv/send timeout. SSL_accept runs
      * inline in the accept loop; without this a slow or malicious client
      * (port scanners that open a connection and send nothing, or the
@@ -4123,6 +4137,7 @@ static void* amalgame_h1_async_accept_fn(void* env, void* arg) {
          * handler, not in the accept setup. */
         int cfd = accept(ctx->srv->fd, (struct sockaddr*)&addr, &alen);
         if (cfd >= 0) {
+            amalgame_net_http_set_nodelay(cfd);
 #ifdef _WIN32
             /* ioctlsocket(FIONBIO) is the Winsock non-blocking switch;
              * there's no CLOEXEC concept (no fork+exec). */
@@ -4180,6 +4195,11 @@ static void* amalgame_h1_async_accept_fn(void* env, void* arg) {
     return NULL;
 }
 
+#if !AMASYNC_HAS_EPOLL
+static inline i64 Amalgame_Net_Http_Http1_ServeMtWith(i64 port,
+        AmalgameNetHttpServerConfig* config, AmalgameClosure* handler);
+#endif
+
 /* Internal worker used by both Http1.ServeAsync and
  * Http1.ServeAsyncWith. `name` only affects log lines. */
 static inline i64 amalgame_h1_serve_async_impl(
@@ -4191,6 +4211,19 @@ static inline i64 amalgame_h1_serve_async_impl(
         fprintf(stderr, "%s: handler is NULL\n", name);
         return -1;
     }
+#if !AMASYNC_HAS_EPOLL
+    /* v0.31.0: async I/O needs epoll (Linux). Elsewhere WaitFd* returns
+     * 0 at once, so the fiber accept loop would spin without ever
+     * accepting. Serve with threads instead: same handler, same config,
+     * so an app developed on macOS / Windows runs unchanged. */
+    fprintf(stderr, "%s: async I/O is Linux-only; serving with threads (ServeMtWith) on this platform\n", name);
+    if (!config) {
+        /* ServeAsync keeps connections alive by default; so does this. */
+        config = Amalgame_Net_Http_HttpServerConfig_Default();
+        config->idle_timeout_sec = 5;
+    }
+    return Amalgame_Net_Http_Http1_ServeMtWith(port, config, handler);
+#endif
     AmalgameH1Server* srv = Amalgame_Net_Http_H1Server_Listen(
         port, config ? config->listen_backlog : 0);
     if (!srv || !srv->listening) {

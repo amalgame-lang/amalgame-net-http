@@ -82,7 +82,7 @@ build() {  # pkgdir facade.o test.am out
     for s in $SRC; do ext="$ext --external $1/$s"; done
     "$AMC" -o "$4" "$3" $ext > "$B/amc.log" 2>&1 || { tail -5 "$B/amc.log"; return 1; }
     gcc -O2 -I"$1/runtime" -I"$RT" -I"$ASYNC_RT" -I"$TLS_RT" "$4.c" "$2" \
-        -lgc -lm -lpthread -lssl -lcrypto -lnghttp2 -lcurl -lz -o "$4" > "$B/cc.log" 2>&1 \
+        -lgc -lm -lpthread -lssl -lcrypto -lnghttp2 -lz -o "$4" > "$B/cc.log" 2>&1 \
         || { grep -E "error" "$B/cc.log" | head -10; return 1; }
 }
 build "$PKG" "$FACADE_O" "$PKG/tests/client_verify.am" "$B/cli"

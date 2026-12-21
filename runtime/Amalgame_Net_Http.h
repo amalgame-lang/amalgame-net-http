@@ -2487,6 +2487,46 @@ static int amalgame_h1_send_all(AmalgameH1Conn* c, const void* buf, size_t n) {
     return 0;
 }
 
+/* v0.32.0: send status line + header block + blank line + body as ONE
+ * write when it fits in 64 KiB (TCP_NODELAY is on: four send() calls
+ * were four packets per response). Bigger responses go out in two
+ * writes (head, then body). Returns 0 on success like send_all. */
+static inline int _amh1_send_response(AmalgameH1Conn* c,
+                                      const char* start, size_t start_len,
+                                      const char* hdrs, size_t hdrs_len,
+                                      const char* body, size_t blen) {
+    size_t head_len = start_len + hdrs_len + 2;
+    size_t total = head_len + blen;
+    char stackbuf[8192];
+    char* buf = stackbuf;
+    if (total > 65536) {
+        /* large body: coalesce the head only */
+        if (head_len > sizeof(stackbuf)) {
+            buf = (char*) malloc(head_len);
+            if (!buf) return -1;
+        }
+        memcpy(buf, start, start_len);
+        if (hdrs_len) memcpy(buf + start_len, hdrs, hdrs_len);
+        memcpy(buf + start_len + hdrs_len, "\r\n", 2);
+        int rc = amalgame_h1_send_all(c, buf, head_len);
+        if (buf != stackbuf) free(buf);
+        if (rc != 0) return rc;
+        return blen ? amalgame_h1_send_all(c, body, blen) : 0;
+    }
+    if (total > sizeof(stackbuf)) {
+        buf = (char*) malloc(total);
+        if (!buf) return -1;
+    }
+    memcpy(buf, start, start_len);
+    if (hdrs_len) memcpy(buf + start_len, hdrs, hdrs_len);
+    memcpy(buf + start_len + hdrs_len, "\r\n", 2);
+    if (blen) memcpy(buf + head_len, body, blen);
+    int rc = amalgame_h1_send_all(c, buf, total);
+    if (buf != stackbuf) free(buf);
+    return rc;
+}
+
+
 /* ── parse one HTTP/1.1 request off the wire ─────────────────────
  * Returns 1 on success, 0 on clean peer close, -1 on parse error.
  * Caller owns the conn struct; we fill in method/path/headers/body. */
@@ -2942,10 +2982,8 @@ static inline void Amalgame_Net_Http_H1Conn_Respond(AmalgameH1Conn* c,
         /* v0.9.1: send_all loops on partial writes and parks the
          * fiber via WaitFdWritable on EAGAIN when c->async_io. The
          * synchronous path collapses to a plain blocking send(). */
-        if (amalgame_h1_send_all(c, header, (size_t)header_len) == 0
-            && blen > 0) {
-            amalgame_h1_send_all(c, body, blen);
-        }
+        if (header_len < (int) sizeof(header))
+            _amh1_send_response(c, header, (size_t)header_len - 2, "", 0, body, blen);
     }
     c->response_sent = 1;
 }
@@ -3025,25 +3063,10 @@ static inline void Amalgame_Net_Http_H1Conn_RespondFull(AmalgameH1Conn* c,
         return;
     }
 
-    if (amalgame_h1_send_all(c, start, (size_t)start_len) != 0) {
-        c->response_sent = 1;
-        return;
-    }
-    if (headers_block && headers_block[0]) {
-        size_t hlen = strlen(headers_block);
-        if (amalgame_h1_send_all(c, headers_block, hlen) != 0) {
-            c->response_sent = 1;
-            return;
-        }
-    }
-    /* End of headers */
-    if (amalgame_h1_send_all(c, "\r\n", 2) != 0) {
-        c->response_sent = 1;
-        return;
-    }
-    if (blen > 0) {
-        amalgame_h1_send_all(c, body, blen);
-    }
+    _amh1_send_response(c, start, (size_t)start_len,
+        headers_block ? headers_block : "",
+        headers_block ? strlen(headers_block) : 0,
+        body, blen);
     c->response_sent = 1;
 }
 
@@ -3206,18 +3229,10 @@ static inline void Amalgame_Net_Http_H1Conn_RespondBytesFull(AmalgameH1Conn* c,
         c->response_sent = 1;
         return;
     }
-    if (amalgame_h1_send_all(c, start, (size_t)start_len) != 0) {
-        c->response_sent = 1; return;
-    }
-    if (headers_block && headers_block[0]) {
-        if (amalgame_h1_send_all(c, headers_block, strlen(headers_block)) != 0) {
-            c->response_sent = 1; return;
-        }
-    }
-    if (amalgame_h1_send_all(c, "\r\n", 2) != 0) {
-        c->response_sent = 1; return;
-    }
-    if (blen > 0) { amalgame_h1_send_all(c, body, blen); }
+    _amh1_send_response(c, start, (size_t)start_len,
+        headers_block ? headers_block : "",
+        headers_block ? strlen(headers_block) : 0,
+        body, blen);
     c->response_sent = 1;
 }
 

@@ -17,7 +17,11 @@ amc package add tls         # required for HTTPS
 amc package add net-http
 ```
 
-No system dependencies beyond what `amalgame-tls` already requires (OpenSSL dev headers).
+System libraries: OpenSSL (`-lssl -lcrypto`, through `amalgame-tls`) and
+**libnghttp2** (`-lnghttp2`, the HTTP/2 side — linked even for an HTTP/1.1-only
+server). Debian/Ubuntu: `sudo apt install libgc-dev libssl-dev libnghttp2-dev`;
+macOS: `brew install bdw-gc openssl@3 libnghttp2`; MSYS2:
+`pacman -S mingw-w64-ucrt-x86_64-{gc,openssl,nghttp2}`.
 
 ## API at a glance
 

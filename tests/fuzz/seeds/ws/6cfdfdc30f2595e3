@@ -1,0 +1,10 @@
+GET /chat HTTP/1.1
+Host: a.example
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Origin: https://a.example
+Sec-WebSocket-Protocol: superchat, chat
+Sec-WebSocket-Version: 13
+
+ÅÖ7˙!=üMQX

@@ -142,26 +142,38 @@ public class HttpRequest {
         // v0.33.0: nothing to decode (the usual path / key / value) →
         // return s as is. The loop below allocates per character.
         if (!String_Contains(s, "%") && !String_Contains(s, "+")) { return s }
+        // v0.33.2: one pass into one buffer. Appending a character at a
+        // time (out = out + c, with String_CharAt1 measuring s on every
+        // call) was O(n²): decoding a 256 KiB query or form body took
+        // seconds — a cheap way to stall a server. Same rules as before:
+        // %HH → that byte (%00 dropped), '+' → space, anything else —
+        // a stray or short '%' included — copied as is.
         var out: string = ""
-        let n: int = String_Length(s)
-        var i: int = 0
-        while (i < n) {
-            let c: string = String_CharAt1(s, i)
-            if (c == "%" && i + 2 < n) {
-                let h1: int = HttpRequest.HexDigit(String_CharAt1(s, i + 1))
-                let h2: int = HttpRequest.HexDigit(String_CharAt1(s, i + 2))
-                if (h1 >= 0 && h2 >= 0) {
-                    out = out + String_FromByte(h1 * 16 + h2)
-                    i = i + 3
-                    continue
+        @c {
+            size_t n = strlen(s);
+            char* o = (char*) GC_MALLOC_ATOMIC(n + 1);
+            size_t w = 0;
+            for (size_t i = 0; i < n; i++) {
+                char ch = s[i];
+                if (ch == '%' && i + 2 < n) {
+                    int h[2];
+                    for (int k = 0; k < 2; k++) {
+                        char x = s[i + 1 + k];
+                        h[k] = (x >= '0' && x <= '9') ? x - '0'
+                             : (x >= 'a' && x <= 'f') ? x - 'a' + 10
+                             : (x >= 'A' && x <= 'F') ? x - 'A' + 10 : -1;
+                    }
+                    if (h[0] >= 0 && h[1] >= 0) {
+                        char b = (char) (h[0] * 16 + h[1]);
+                        if (b) o[w++] = b;
+                        i += 2;
+                        continue;
+                    }
                 }
+                o[w++] = (ch == '+') ? ' ' : ch;
             }
-            if (c == "+") {
-                out = out + " "
-            } else {
-                out = out + c
-            }
-            i = i + 1
+            o[w] = 0;
+            out = (code_string) o;
         }
         return out
     }

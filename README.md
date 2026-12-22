@@ -365,6 +365,13 @@ These are all planned for v0.1.x releases ahead of `amalgame-web v0.1`.
 ./tests/run_tests.sh /path/to/amc
 ```
 
+Fuzzing (gcc, ASan + UBSan; CI runs 90 s per target): the HTTP/1.1
+request parser, the WebSocket handshake + frame parser and `HttpParser`.
+
+```bash
+./tests/fuzz/fuzz.sh /path/to/amc 90      # seconds per target; 0 = replay only
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](./LICENSE).

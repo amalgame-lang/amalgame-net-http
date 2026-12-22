@@ -1,0 +1,40 @@
+// Fuzz target for the pure-Amalgame HTTP/1.1 parser (http_parser.am):
+// HttpParser.ParseFull / ParseHeaders / ParseResponse / DeChunk /
+// ParseHex, plus the HttpRequest helpers they feed (ParseQuery,
+// UrlDecode, Header, Cookie, Form). Driven by fuzz_http_parser.c.
+
+namespace Amalgame.Net.Http
+
+import Amalgame.Collections
+import Amalgame.String
+
+class FuzzHttpParser {
+    public static string Run(string src) {
+        let req: HttpRequest = HttpParser.ParseFull(src)
+        if (req != null) {
+            req.Header("Host")
+            req.Header("content-type")
+            req.Cookie("session")
+            req.Form()
+            req.IsMultipart()
+            let keys: List<string> = req.Query.Keys()
+            let kn: int = keys.Count()
+            for i in 0..kn {
+                req.Query.Get(keys.Get(i))
+            }
+        }
+        let resp: HttpResponse = HttpParser.ParseResponse(src)
+        if (resp != null) {
+            HttpParser.HeaderValue(resp, "content-length")
+        }
+        HttpParser.DeChunk(src)
+        HttpParser.ParseHex(src)
+        HttpRequest.ParseQuery(src)
+        HttpRequest.UrlDecode(src)
+        return ""
+    }
+
+    public static void Main() {
+        Console.WriteLine(FuzzHttpParser.Run("GET / HTTP/1.1"))
+    }
+}

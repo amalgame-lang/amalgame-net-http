@@ -230,6 +230,55 @@ public class Program {
                 + HttpRequest.UrlDecode("/%C3%A0-propos") + "'")
         }
 
+        // v0.33.2 (found by fuzzing): a chunk size too big for an int.
+        // ParseHex overflowed (v * 16) and DeChunk overflowed dataStart +
+        // size: undefined behaviour, any size could come out.
+        if (HttpParser.ParseHex("7fffffffffffffff") == 9223372036854775807
+            && HttpParser.ParseHex("10000000000000000") == -1
+            && HttpParser.ParseHex("fffffffffffffffffffff") == -1) {
+            Console.WriteLine("[PASS] ParseHex reports overflow as -1")
+        } else {
+            Console.WriteLine("[FAIL] ParseHex overflow")
+        }
+        let bigChunk: string = "7fffffffffffffff" + crlf + "abc"
+        let fullChunk: string = "3" + crlf + "abc" + crlf + "ffffffffffffffffff" + crlf + "zz"
+        if (HttpParser.DeChunk(bigChunk) == "abc" && HttpParser.DeChunk(fullChunk) == "abc") {
+            Console.WriteLine("[PASS] DeChunk with an oversized chunk size")
+        } else {
+            Console.WriteLine("[FAIL] DeChunk oversized chunk got '" + HttpParser.DeChunk(bigChunk) + "'")
+        }
+
+        // v0.33.2: UrlDecode / DeChunk rewritten as one pass (they were
+        // O(n²)); same results as before on the edge cases.
+        if (HttpRequest.UrlDecode("a%2") == "a%2" && HttpRequest.UrlDecode("%zz%4") == "%zz%4"
+            && HttpRequest.UrlDecode("x%00y") == "xy" && HttpRequest.UrlDecode("a+b%2Bc%2b") == "a b+c+"
+            && HttpRequest.UrlDecode("%%41") == "%A" && HttpRequest.UrlDecode("100%") == "100%") {
+            Console.WriteLine("[PASS] UrlDecode edge cases")
+        } else {
+            Console.WriteLine("[FAIL] UrlDecode edge cases")
+        }
+        let chunked: string = " 5;ext=1" + crlf + "hello" + crlf + "6 " + crlf + " world" + crlf + "0" + crlf + "X-T: t" + crlf + crlf
+        if (HttpParser.DeChunk(chunked) == "hello world" && HttpParser.DeChunk("zz" + crlf + "abc") == ""
+            && HttpParser.DeChunk("a" + crlf + "short") == "short" && HttpParser.DeChunk("") == "") {
+            Console.WriteLine("[PASS] DeChunk edge cases")
+        } else {
+            Console.WriteLine("[FAIL] DeChunk edge cases got '" + HttpParser.DeChunk(chunked) + "'")
+        }
+        var plus: string = "a+"
+        for pi in 0..19 {
+            plus = plus + plus
+        }
+        var many: string = "1" + crlf + "x" + crlf
+        for mi in 0..16 {
+            many = many + many
+        }
+        if (String_Length(HttpRequest.UrlDecode(plus)) == 1048576
+            && String_Length(HttpParser.DeChunk(many)) == 65536) {
+            Console.WriteLine("[PASS] UrlDecode 1 MiB / DeChunk 64 Ki chunks in linear time")
+        } else {
+            Console.WriteLine("[FAIL] UrlDecode / DeChunk on large input")
+        }
+
         Console.WriteLine("done")
     }
 }

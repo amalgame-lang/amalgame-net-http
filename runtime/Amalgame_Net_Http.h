@@ -2567,6 +2567,18 @@ static inline int amalgame_h1_framing_ok(const AmalgameH1Header* headers, int co
     return 1;
 }
 
+/* v0.33.2: first CRLF in [p, end), or NULL. Bounded (memchr), unlike the
+ * strstr the parser used, which stopped at a NUL byte inside the head. */
+static inline char* amalgame_h1_find_crlf(char* p, char* end) {
+    while (p < end) {
+        char* cr = (char*)memchr(p, '\r', (size_t)(end - p));
+        if (!cr || cr + 1 >= end) return NULL;
+        if (cr[1] == '\n') return cr;
+        p = cr + 1;
+    }
+    return NULL;
+}
+
 static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
     /* v0.33.0: read into a 4 KiB buffer on the stack first and move to a
      * 64 KiB heap buffer only when the request line + headers do not fit.
@@ -2615,13 +2627,30 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
         return -1;
     }
 
+    /* v0.33.2 (found by fuzzing): a request head holding a NUL byte, or a
+     * CR or LF that is not part of a CRLF, is rejected. A NUL cut the
+     * strstr-based line scan short and every header after it was dropped
+     * unseen (a Transfer-Encoding among them); a bare LF is a line end to
+     * many proxies but not to this parser. Either way the two sides frame
+     * the request differently — a request-smuggling vector. */
+    for (int i = 0; i < headers_len; i++) {
+        char ch = buf[i];
+        if (ch == 0) return -1;
+        if (ch == '\n' && (i == 0 || buf[i - 1] != '\r')) return -1;
+        if (ch == '\r' && buf[i + 1] != '\n') return -1;  /* buf[headers_len] is eoh's CR */
+    }
+
     /* ── Request line: METHOD SP TARGET SP HTTP/1.1 CRLF ──────── */
-    char* sp1 = (char*)memchr(buf, ' ', headers_len);
+    /* v0.33.2: both spaces are looked for inside the FIRST line. They were
+     * searched across the whole head, so "GET /x\r\nHost: a b\r\n…" (no
+     * version) took "/x\r\nHost: a" as the target and "b" as the version. */
+    char* eol = amalgame_h1_find_crlf(buf, eoh + 2);
+    if (!eol) return -1;
+    int line_len = (int)(eol - buf);
+    char* sp1 = (char*)memchr(buf, ' ', line_len);
     if (!sp1) return -1;
-    char* sp2 = (char*)memchr(sp1 + 1, ' ', headers_len - (int)(sp1 - buf) - 1);
+    char* sp2 = (char*)memchr(sp1 + 1, ' ', line_len - (int)(sp1 - buf) - 1);
     if (!sp2) return -1;
-    char* eol = strstr(sp2 + 1, "\r\n");
-    if (!eol || eol > eoh) return -1;
 
     int meth_len = (int)(sp1 - buf);
     int targ_len = (int)(sp2 - sp1 - 1);
@@ -2630,8 +2659,11 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
     /* Strict request line: reject empty method / target / version. This
      * catches double-space request lines ("GET  /x HTTP/1.1" → empty
      * target) that strict proxies and this server could frame
-     * differently — a request-line desync vector. */
+     * differently — a request-line desync vector. A third space
+     * ("GET /x HTTP/1.1 y") or a tab anywhere in the line (a separator
+     * to lenient parsers, RFC 9112 §3) is rejected for the same reason. */
     if (meth_len == 0 || targ_len == 0 || vers_len == 0) return -1;
+    if (memchr(sp2 + 1, ' ', vers_len) || memchr(buf, '\t', line_len)) return -1;
 
     /* Per-conn URL cap. Same fallback rule. */
     if (c->config && c->config->max_url_bytes > 0
@@ -2662,13 +2694,29 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
     c->version[vers_len] = 0;
 
     /* ── Headers ───────────────────────────────────────────────── */
+    /* v0.33.2 (found by fuzzing): a field line is rejected, not skipped,
+     * when it has no colon, an empty name, or whitespace in or before the
+     * name ("Transfer-Encoding : chunked", or a folded " Transfer-Encoding:
+     * chunked" line, RFC 9112 §5.1 / §5.2); so is a request with more than
+     * AMALGAME_H1_MAX_HEADERS fields. Each of these used to be dropped
+     * silently, and a dropped Transfer-Encoding / Content-Length is one a
+     * lenient proxy in front may honour: the anti-smuggling check below
+     * never saw it. */
     c->header_count = 0;
+    c->body_file = NULL;       /* v0.33.2: not left over from a spooled */
+    c->body_file_len = 0;      /* request earlier on this connection    */
     char* line = eol + 2;
-    while (line < eoh && c->header_count < AMALGAME_H1_MAX_HEADERS) {
-        char* eol2 = strstr(line, "\r\n");
-        if (!eol2 || eol2 > eoh) break;
+    char* hend = eoh + 2;      /* the last field line's CRLF is eoh[0..1] */
+    while (line < hend) {
+        char* eol2 = amalgame_h1_find_crlf(line, hend);
+        if (!eol2) return -1;
         char* colon = (char*)memchr(line, ':', eol2 - line);
-        if (colon) {
+        if (!colon || colon == line) return -1;
+        for (const char* np = line; np < colon; np++) {
+            if (*np == ' ' || *np == '\t') return -1;
+        }
+        if (c->header_count >= AMALGAME_H1_MAX_HEADERS) return -1;
+        {
             int name_len = (int)(colon - line);
             const char* vp = colon + 1;
             while (vp < eol2 && (*vp == ' ' || *vp == '\t')) vp++;
@@ -2771,14 +2819,18 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
     /* In-RAM body cap. Precedence: per-conn config (Http1.ServeWith) >
      * process-global (Http1.SetMaxBodyBytes) > compile-time constant.
      * Zero at a level = fall through to the next. */
-    int max_body = AMALGAME_H1_MAX_BODY;
+    /* v0.33.2: kept 64-bit. Cast to int, a cap of 2 GiB or more wrapped
+     * (4 GiB + 1 became 1, 3 GiB a negative cap refusing every body); the
+     * in-RAM body length is an int32_t, so that is the ceiling. */
+    i64 max_body = AMALGAME_H1_MAX_BODY;
     if (amalgame_net_http_max_body > 0) {
-        max_body = (int)amalgame_net_http_max_body;
+        max_body = (i64)amalgame_net_http_max_body;
     }
     if (c->config && c->config->max_body_bytes > 0) {
-        max_body = (int)c->config->max_body_bytes;
+        max_body = c->config->max_body_bytes;
     }
-    if (content_length > (long)max_body) return -1;
+    if (max_body > 0x7FFFFFFE) max_body = 0x7FFFFFFE;
+    if ((i64)content_length > max_body) return -1;
 
     if (content_length > 0) {
         c->body = (char*)GC_MALLOC_ATOMIC(content_length + 1);

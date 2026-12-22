@@ -1,0 +1,4 @@
+GET http://example.com:8080/p?q HTTP/1.1
+Host: example.com
+X:
+

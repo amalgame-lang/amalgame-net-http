@@ -68,3 +68,21 @@ jobs:
 
       - name: Run tests
         run: ./tests/run_tests.sh "$AMC"
+
+      # v0.33.2: bounded fuzzing (tests/fuzz/fuzz.sh) — replays the
+      # regression inputs and seeds, then fuzzes the HTTP/1.1 request
+      # parser, the WebSocket frame parser and HttpParser for 90 s each
+      # (in parallel) under ASan + UBSan. Fails on any crash, oracle
+      # failure or hang; the inputs are uploaded.
+      - name: Fuzz (bounded)
+        env:
+          FUZZ_OUT: ${{ runner.temp }}/fuzz
+        run: ./tests/fuzz/fuzz.sh "$AMC" 90
+
+      - name: Upload fuzz findings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-findings
+          path: ${{ runner.temp }}/fuzz
+          retention-days: 7

@@ -1,0 +1,5 @@
+GET /p?q=%E2%82%AC&x=1&x=2 HTTP/1.1
+Cookie: a=b; session=xyz; c
+Content-Type: application/x-www-form-urlencoded
+
+k=v&k2=v%262

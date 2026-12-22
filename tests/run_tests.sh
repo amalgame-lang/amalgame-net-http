@@ -518,6 +518,23 @@ else
     exit 1
 fi
 
+# ── v0.33.2: request-head parsing found by fuzzing (tests/fuzz/) ──
+echo -e "\n── HTTP/1.1 request-head parsing (h1_parse_test.c) ──"
+cc_quiet 8 gcc -O2 -Iruntime -I"$RUNTIME_DIR" -I"$ASYNC_RUNTIME_DIR" -I"$TLS_RUNTIME_DIR" \
+    tests/h1_parse_test.c -lgc -lssl -lcrypto -lpthread -o "$BUILD_DIR/h1_parse_test"
+if [ ! -x "$BUILD_DIR/h1_parse_test" ]; then
+    echo -e "${RED}FAIL${NC} (h1 parse test build)"
+    exit 1
+fi
+HP_OUT=$("$BUILD_DIR/h1_parse_test")
+echo "$HP_OUT"
+if echo "$HP_OUT" | grep -q "^PASS$"; then
+    echo -e "${GREEN}PASS${NC} (request line, field lines, NUL / bare CR / LF, header cap, keep-alive BodyFile, body cap)"
+else
+    echo -e "${RED}FAIL${NC} (h1 request-head parsing)"
+    exit 1
+fi
+
 # ── End-to-end (server + client as separate processes) ────────────
 echo -e "\n── End-to-end test (server + client) ──"
 build_test tests/server_test.am "$BUILD_DIR/server_test" || { echo "server build failed"; exit 1; }

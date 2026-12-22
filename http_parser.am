@@ -164,40 +164,67 @@ public class HttpParser {
     // payload. Each chunk is "<hex-size>[;ext]CRLF<data>CRLF"; a final
     // "0CRLF" (optionally followed by trailers + CRLF) ends the stream.
     // Tolerant: stops on a malformed size or when the data runs short.
+    //
+    // v0.33.2: one pass in C. The loop copied the rest of the body
+    // (Substring) and the output so far (out = out + data) for every
+    // chunk: O(n²), seconds for a few hundred KiB of small chunks. And
+    // `dataStart + size > total` overflowed for a size near 2^63 (found
+    // by fuzzing). Same rules as before: the size is the hex digits after
+    // leading whitespace, up to the first other character (";ext" and
+    // trailing junk ignored); 0, a malformed size or one past an int ends
+    // the body; a short last chunk keeps what is there.
     public static string DeChunk(string body) {
-        let crlf: string = HttpParser.Crlf()
-        let clen: int = String_Length(crlf)
-        let total: int = String_Length(body)
         var out: string = ""
-        var pos: int = 0
-        while (pos < total) {
-            let sub: string = String_Substring(body, pos, total - pos)
-            let nl: int = String_IndexOf(sub, crlf)
-            if (nl < 0) { break }
-            var sizeLine: string = String_Substring(sub, 0, nl)
-            let semi: int = String_IndexOf(sizeLine, ";")   // drop chunk-extensions
-            if (semi >= 0) { sizeLine = String_Substring(sizeLine, 0, semi) }
-            let size: int = HttpParser.ParseHex(String_Trim(sizeLine))
-            if (size <= 0) { break }                          // 0 = last chunk
-            let dataStart: int = pos + nl + clen
-            if (dataStart + size > total) {
-                out = out + String_Substring(body, dataStart, total - dataStart)
-                break
+        @c {
+            const char* b = body ? body : "";
+            size_t total = strlen(b);
+            char* o = (char*) GC_MALLOC_ATOMIC(total + 1);
+            size_t w = 0, pos = 0;
+            while (pos < total) {
+                const char* nl = strstr(b + pos, "\r\n");
+                if (!nl) break;
+                const char* p = b + pos;
+                while (p < nl && (*p == ' ' || (*p >= '\t' && *p <= '\r'))) p++;
+                long long size = 0;
+                int overflow = 0;
+                for (; p < nl; p++) {
+                    char x = *p;
+                    int d = (x >= '0' && x <= '9') ? x - '0'
+                          : (x >= 'a' && x <= 'f') ? x - 'a' + 10
+                          : (x >= 'A' && x <= 'F') ? x - 'A' + 10 : -1;
+                    if (d < 0) break;
+                    if (size > 576460752303423487LL) { overflow = 1; break; }   /* (2^63 - 1) / 16 */
+                    size = size * 16 + d;
+                }
+                if (overflow || size <= 0) break;
+                size_t data = (size_t) (nl - b) + 2;
+                if ((unsigned long long) size > total - data) {
+                    memcpy(o + w, b + data, total - data);
+                    w += total - data;
+                    break;
+                }
+                memcpy(o + w, b + data, (size_t) size);
+                w += (size_t) size;
+                pos = data + (size_t) size + 2;
             }
-            out = out + String_Substring(body, dataStart, size)
-            pos = dataStart + size + clen                     // skip data + trailing CRLF
+            o[w] = 0;
+            out = (code_string) o;
         }
         return out
     }
 
     // Parse a lowercase/uppercase hex string to int. Returns 0 on the
-    // empty string; stops at the first non-hex character.
+    // empty string; stops at the first non-hex character. v0.33.2: returns
+    // -1 when the value does not fit in an int (found by fuzzing): a chunk
+    // size of 16 or more hex digits overflowed v * 16 (undefined behaviour
+    // in the generated C) and could come out as any size, negative or not.
     public static int ParseHex(string s) {
         let n: int = String_Length(s)
         var v: int = 0
         for i in 0..n {
             let d: int = HttpParser.HexNibble(String_CharAt1(s, i))
             if (d < 0) { break }
+            if (v > 576460752303423487) { return -1 }   // (2^63 - 1) / 16
             v = v * 16 + d
         }
         return v

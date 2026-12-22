@@ -1,0 +1,5 @@
+GET /users/42?x=1&y=%20z HTTP/1.1
+Host: a
+User-Agent: curl/8
+Accept: */*
+

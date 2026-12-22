@@ -4904,10 +4904,11 @@ static inline i64 Amalgame_Net_Http_Http1_ServeWith(
  *   - Text + binary frames (opcodes 0x1 / 0x2).
  *   - PING / PONG handled transparently (server replies to PING).
  *   - CLOSE handled (handler's ReceiveText returns "").
- *   - Fragmentation NOT supported yet — multi-fragment messages
- *     get rejected (most browsers/libs send single-fragment for
- *     small messages).
- *   - Payload capped at AMALGAME_WS_MAX_PAYLOAD (1 MB by default).
+ *   - Fragmented messages are reassembled (v0.34.0; rejected before).
+ *   - Message capped at AMALGAME_WS_MAX_PAYLOAD (1 MB by default),
+ *     or Ws.SetMaxMessageBytes(n) (v0.34.0).
+ *   - v0.34.0: RFC 6455 frame rules enforced by WsConn.ReceiveText —
+ *     see amalgame_ws_recv_message below (close 1002 / 1007 / 1009).
  *   - One connection at a time (no threading).
  *
  * Requires OpenSSL (SHA1 + base64) — uses the same probe as the
@@ -4916,6 +4917,17 @@ static inline i64 Amalgame_Net_Http_Http1_ServeWith(
  * v0.4.x will add Wss.Serve (TLS-wrapped) for wss:// URLs from
  * HTTPS pages.
  * ──────────────────────────────────────────────────────────────── */
+
+/* v0.34.0: process-global WebSocket message cap (bytes, after
+ * reassembly of fragments). 0 = AMALGAME_WS_MAX_PAYLOAD (1 MiB). Weak +
+ * external linkage for the same cross-TU reason as
+ * amalgame_net_http_max_body. A larger message fails the connection
+ * with close code 1009. */
+long amalgame_ws_max_message __attribute__((weak)) = 0;
+
+static inline void Amalgame_Net_Http_Ws_SetMaxMessageBytes(i64 n) {
+    amalgame_ws_max_message = n > 0 ? (long) n : 0;
+}
 
 #ifdef AMALGAME_HAS_OPENSSL
 
@@ -5129,22 +5141,221 @@ static int amalgame_ws_recv_frame(int fd, SSL* ssl, char** out, size_t* out_len,
     }
 }
 
+/* ── v0.34.0: RFC 6455 frame rules (issue #28) ─────────────────────
+ * Additive only: new static helpers. amalgame_ws_recv_frame above is
+ * left as it was; WsConn.ReceiveText now reads through
+ * amalgame_ws_recv_message, which fails the connection (Close frame
+ * with a status code, then the connection is marked closed) on:
+ *   1002  an unmasked client frame (§5.1); RSV1-3 set, no extension
+ *         being negotiated (§5.2); a reserved opcode 0x3-0x7 / 0xB-0xF
+ *         (§5.2); a control frame with FIN=0 or a payload over 125
+ *         bytes (§5.5); a continuation frame with no message in
+ *         progress, or a new data frame inside a fragmented message
+ *         (§5.4); a Close payload of 1 byte or with an invalid status
+ *         code (§7.4);
+ *   1007  a text message (after reassembly) or a Close reason that is
+ *         not valid UTF-8 (§8.1);
+ *   1009  a message larger than Ws.SetMaxMessageBytes (1 MiB default).
+ * Fragmented messages are reassembled; PING / PONG may arrive between
+ * fragments (§5.4). */
+
+#define AMALGAME_WS_CLOSE_PROTOCOL_ERROR  1002
+#define AMALGAME_WS_CLOSE_INVALID_PAYLOAD 1007
+#define AMALGAME_WS_CLOSE_TOO_BIG         1009
+#define AMALGAME_WS_CLOSE_INTERNAL_ERROR  1011
+
+static inline uint64_t amalgame_ws_max_message_bytes(void) {
+    long m = amalgame_ws_max_message;
+    return m > 0 ? (uint64_t)m : (uint64_t)AMALGAME_WS_MAX_PAYLOAD;
+}
+
+/* Strict UTF-8 (RFC 3629): no overlong form, no surrogate
+ * (U+D800-U+DFFF), nothing above U+10FFFF, no truncated sequence. */
+static inline int amalgame_ws_utf8_valid(const unsigned char* s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = s[i];
+        if (c < 0x80) { i++; continue; }
+        size_t need;
+        unsigned char lo = 0x80, hi = 0xBF;   /* range of the 2nd byte */
+        if (c >= 0xC2 && c <= 0xDF)      need = 1;
+        else if (c == 0xE0)              { need = 2; lo = 0xA0; }
+        else if (c == 0xED)              { need = 2; hi = 0x9F; }
+        else if (c >= 0xE1 && c <= 0xEF) need = 2;
+        else if (c == 0xF0)              { need = 3; lo = 0x90; }
+        else if (c >= 0xF1 && c <= 0xF3) need = 3;
+        else if (c == 0xF4)              { need = 3; hi = 0x8F; }
+        else return 0;
+        if (n - i - 1 < need) return 0;
+        if (s[i + 1] < lo || s[i + 1] > hi) return 0;
+        for (size_t k = 2; k <= need; k++)
+            if ((s[i + k] & 0xC0) != 0x80) return 0;
+        i += need + 1;
+    }
+    return 1;
+}
+
+/* Status codes a peer may send in a Close frame (RFC 6455 §7.4 and
+ * the IANA registry; 1004-1006 and 1015 must never be on the wire). */
+static inline int amalgame_ws_close_code_valid(unsigned code) {
+    if (code >= 1000 && code <= 1003) return 1;
+    if (code >= 1007 && code <= 1014) return 1;
+    return code >= 3000 && code <= 4999;
+}
+
+static inline void amalgame_ws_send_close_code(int fd, SSL* ssl, int code) {
+    char p[2];
+    p[0] = (char)((code >> 8) & 0xFF);
+    p[1] = (char)(code & 0xFF);
+    amalgame_ws_send_frame(fd, ssl, 0x8, p, 2);
+}
+
+/* After failing the connection: drop (without waiting) what the peer has
+ * already sent and the parser did not read — the rest of a rejected
+ * frame. Closing a TCP socket with unread data sends a RST instead of a
+ * FIN, and a RST can make the peer lose the Close frame just sent.
+ * Best effort, plain TCP only (at most 256 KiB). */
+static inline void amalgame_ws_discard_pending(int fd, SSL* ssl) {
+    if (ssl || fd < 0) return;
+    char tmp[4096];
+    for (int i = 0; i < 64; i++) {
+        ssize_t r = recv(fd, tmp, sizeof tmp, MSG_DONTWAIT);
+        if (r > 0) continue;
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+/* Receive the next complete message. Returns:
+ *    0  a message: *opcode_out = 0x1 (text, valid UTF-8), 0x2 (binary)
+ *       or 0x8 (Close; *out = its payload, already validated);
+ *       *out is GC-allocated and NUL-terminated, *out_len its length;
+ *   -1  EOF or I/O error (nothing sent);
+ *   >0  the peer broke a rule: the close code to send (1002, 1007,
+ *       1009, 1011), nothing sent yet.
+ * PINGs are answered with a PONG, PONGs dropped, both also between the
+ * fragments of a message. */
+static inline int amalgame_ws_recv_message(int fd, SSL* ssl, char** out,
+                                           size_t* out_len, int* opcode_out) {
+    const uint64_t max = amalgame_ws_max_message_bytes();
+    char*  msg = NULL;
+    size_t mlen = 0, mcap = 0;
+    int    msg_op = 0;            /* opcode of the fragmented message in progress */
+    for (;;) {
+        unsigned char hdr[2];
+        if (amalgame_ws_read_full(fd, ssl, hdr, 2) < 0) return -1;
+        int fin     = (hdr[0] & 0x80) != 0;
+        int rsv     = hdr[0] & 0x70;
+        int opcode  = hdr[0] & 0x0F;
+        int masked  = (hdr[1] & 0x80) != 0;
+        int control = (opcode & 0x8) != 0;
+        uint64_t plen = hdr[1] & 0x7F;
+        if (rsv) return AMALGAME_WS_CLOSE_PROTOCOL_ERROR;
+        if (control) {
+            if (opcode > 0xA || !fin || plen > 125) return AMALGAME_WS_CLOSE_PROTOCOL_ERROR;
+        } else if (opcode == 0x0) {
+            if (!msg_op) return AMALGAME_WS_CLOSE_PROTOCOL_ERROR;
+        } else if (opcode == 0x1 || opcode == 0x2) {
+            if (msg_op) return AMALGAME_WS_CLOSE_PROTOCOL_ERROR;
+        } else {
+            return AMALGAME_WS_CLOSE_PROTOCOL_ERROR;
+        }
+        if (!masked) return AMALGAME_WS_CLOSE_PROTOCOL_ERROR;
+        if (plen == 126) {
+            unsigned char ext[2];
+            if (amalgame_ws_read_full(fd, ssl, ext, 2) < 0) return -1;
+            plen = ((uint64_t)ext[0] << 8) | ext[1];
+        } else if (plen == 127) {
+            unsigned char ext[8];
+            if (amalgame_ws_read_full(fd, ssl, ext, 8) < 0) return -1;
+            plen = 0;
+            for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
+        }
+        if (!control && plen > max - (uint64_t)mlen) return AMALGAME_WS_CLOSE_TOO_BIG;
+        unsigned char mask[4];
+        if (amalgame_ws_read_full(fd, ssl, mask, 4) < 0) return -1;
+
+        if (control) {
+            char cb[126];
+            if (plen > 0 && amalgame_ws_read_full(fd, ssl, cb, (size_t)plen) < 0) return -1;
+            for (uint64_t i = 0; i < plen; i++) cb[i] ^= (char)mask[i & 3];
+            cb[plen] = 0;
+            if (opcode == 0x9) {                         /* PING -> PONG */
+                amalgame_ws_send_frame(fd, ssl, 0xA, cb, (size_t)plen);
+                continue;
+            }
+            if (opcode == 0xA) continue;                 /* PONG */
+            /* CLOSE: empty, or a 2-byte status code + UTF-8 reason */
+            if (plen == 1) return AMALGAME_WS_CLOSE_PROTOCOL_ERROR;
+            if (plen >= 2) {
+                unsigned code = ((unsigned)(unsigned char)cb[0] << 8) | (unsigned char)cb[1];
+                if (!amalgame_ws_close_code_valid(code)) return AMALGAME_WS_CLOSE_PROTOCOL_ERROR;
+                if (!amalgame_ws_utf8_valid((const unsigned char*)cb + 2, (size_t)plen - 2))
+                    return AMALGAME_WS_CLOSE_INVALID_PAYLOAD;
+            }
+            char* c = (char*)GC_MALLOC_ATOMIC((size_t)plen + 1);
+            if (!c) return AMALGAME_WS_CLOSE_INTERNAL_ERROR;
+            memcpy(c, cb, (size_t)plen + 1);
+            *out = c;
+            *out_len = (size_t)plen;
+            *opcode_out = 0x8;
+            return 0;
+        }
+
+        /* data frame: append to the message being assembled */
+        size_t need = mlen + (size_t)plen + 1;
+        if (need > mcap) {
+            size_t ncap = mcap ? mcap * 2 : need;
+            if (ncap < need) ncap = need;
+            if (ncap > (size_t)max + 1) ncap = (size_t)max + 1;
+            char* nb = (char*)GC_MALLOC_ATOMIC(ncap);
+            if (!nb) return AMALGAME_WS_CLOSE_INTERNAL_ERROR;
+            if (mlen) memcpy(nb, msg, mlen);
+            msg = nb;
+            mcap = ncap;
+        }
+        if (plen > 0 && amalgame_ws_read_full(fd, ssl, msg + mlen, (size_t)plen) < 0) return -1;
+        for (uint64_t i = 0; i < plen; i++) msg[mlen + i] ^= (char)mask[i & 3];
+        mlen += (size_t)plen;
+        if (opcode != 0x0) msg_op = opcode;
+        if (!fin) continue;
+        msg[mlen] = 0;
+        if (msg_op == 0x1 && !amalgame_ws_utf8_valid((const unsigned char*)msg, mlen))
+            return AMALGAME_WS_CLOSE_INVALID_PAYLOAD;
+        *out = msg;
+        *out_len = mlen;
+        *opcode_out = msg_op;
+        return 0;
+    }
+}
+
 /* ── Public WsConn accessors / actions ─────────────────────────── */
 
 /* Receive next text message. Returns "" on close or error
- * (handler should break out of its loop in that case). */
+ * (handler should break out of its loop in that case). A peer that
+ * breaks an RFC 6455 rule gets a Close frame with 1002 / 1007 / 1009
+ * and the connection is marked closed (v0.34.0). A binary message is
+ * dropped ("" returned, the connection stays open). */
 static inline code_string Amalgame_Net_Http_WsConn_ReceiveText(
         AmalgameWsConn* c) {
     if (!c || c->closed || c->fd < 0) return "";
     char* buf = NULL;
     size_t blen = 0;
     int op = 0;
-    if (amalgame_ws_recv_frame(c->fd, c->ssl, &buf, &blen, &op) < 0) {
+    (void)amalgame_ws_recv_frame;      /* pre-v0.34 reader, kept as is; no -Wunused-function */
+    int r = amalgame_ws_recv_message(c->fd, c->ssl, &buf, &blen, &op);
+    if (r < 0) {
         c->closed = 1;
         return "";
     }
-    if (op == 0x8) {                   /* CLOSE */
-        amalgame_ws_send_frame(c->fd, c->ssl, 0x8, "", 0);
+    if (r > 0) {                       /* protocol violation: fail the connection */
+        amalgame_ws_send_close_code(c->fd, c->ssl, r);
+        amalgame_ws_discard_pending(c->fd, c->ssl);
+        c->closed = 1;
+        return "";
+    }
+    if (op == 0x8) {                   /* CLOSE: echo the status code, if any */
+        amalgame_ws_send_frame(c->fd, c->ssl, 0x8, buf, blen >= 2 ? 2 : 0);
         c->closed = 1;
         return "";
     }

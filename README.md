@@ -170,6 +170,17 @@ such, never silently ignored. `DownloadToFile` follows the same proxy.
   requests so a stale client gets cleaned up after that interval.
   `Http1.Serve` (no config) keeps the legacy one-request-per-conn
   behavior — opt-in via `Http1.ServeWith` + non-zero `idle_timeout_sec`.
+- ✅ **WebSocket frame rules (RFC 6455)**: `WsConn.ReceiveText`
+  reassembles fragmented messages (PING / PONG allowed between
+  fragments) and fails the connection — a Close frame with the status
+  code, then `IsClosed` is true — on an unmasked client frame, RSV bits
+  set, a reserved opcode, a control frame over 125 bytes or fragmented,
+  a continuation frame with no message in progress or a new data frame
+  inside one, a Close frame of 1 byte or with an invalid code (all
+  1002); a text message or Close reason that is not valid UTF-8
+  (1007); a message over the cap (1009). The cap is 1 MiB per message
+  after reassembly; `Ws.SetMaxMessageBytes(n)` changes it for the
+  process. A valid Close is answered with the same status code.
 
 ## Fiber-driven HTTP/1.1 server — `Http1.ServeAsync` (v0.9.1)
 

@@ -535,6 +535,23 @@ else
     exit 1
 fi
 
+# ── v0.34.0: WebSocket frame rules (RFC 6455, issue #28) ──────────
+echo -e "\n── WebSocket frame rules (ws_frame_test.c) ──"
+cc_quiet 8 gcc -O2 -Iruntime -I"$RUNTIME_DIR" -I"$ASYNC_RUNTIME_DIR" -I"$TLS_RUNTIME_DIR" \
+    tests/ws_frame_test.c -lgc -lssl -lcrypto -lpthread -o "$BUILD_DIR/ws_frame_test"
+if [ ! -x "$BUILD_DIR/ws_frame_test" ]; then
+    echo -e "${RED}FAIL${NC} (ws frame test build)"
+    exit 1
+fi
+WF_OUT=$("$BUILD_DIR/ws_frame_test")
+echo "$WF_OUT"
+if echo "$WF_OUT" | grep -q "^PASS$"; then
+    echo -e "${GREEN}PASS${NC} (masking, RSV bits, opcodes, control frames, fragmentation, UTF-8, Close codes, message cap)"
+else
+    echo -e "${RED}FAIL${NC} (WebSocket frame rules)"
+    exit 1
+fi
+
 # ── End-to-end (server + client as separate processes) ────────────
 echo -e "\n── End-to-end test (server + client) ──"
 build_test tests/server_test.am "$BUILD_DIR/server_test" || { echo "server build failed"; exit 1; }

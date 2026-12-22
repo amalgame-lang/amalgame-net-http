@@ -308,6 +308,9 @@ WsConn_Subprotocol           = { returns = "code_string" }
 Ws_ServeWithProtocols        = { returns = "i64" }
 Ws_ServeWithOrigins          = { returns = "i64" }
 Ws_Serve                     = { returns = "i64" }
+# v0.34.0 — process-global message cap (bytes, after reassembly of
+# fragments; 0 = 1 MiB default). A larger message is closed with 1009.
+Ws_SetMaxMessageBytes        = { returns = "void" }
 
 # ── WssServer / Wss.Serve — wss:// (WebSocket over TLS, v0.4.1) ──
 WssServer_Listen             = { returns = "AmalgameWssServer*" }

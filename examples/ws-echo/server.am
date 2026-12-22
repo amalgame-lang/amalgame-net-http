@@ -17,7 +17,10 @@ public class Program {
         Console.WriteLine("Open examples/ws-echo/client.html in your browser.")
         Console.WriteLine("")
 
-        let handler = conn => {
+        // The parameter type is spelled out: left untyped, amc infers int
+        // for it and the generated C does not compile with GCC 14
+        // (amalgame-lang/Amalgame#736).
+        let handler = (conn: AmalgameWsConn) => {
             Console.WriteLine("[ws] client connected")
             while (!WsConn.IsClosed(conn)) {
                 let msg: string = WsConn.ReceiveText(conn)

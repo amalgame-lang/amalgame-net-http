@@ -19,7 +19,10 @@
  *     before the colon, a folded line), was parsed as that exact header:
  *     a framing header the parser silently skips is a request-smuggling
  *     desync with any proxy that honours it;
- *   - the body length equals Content-Length.
+ *   - the body length equals Content-Length;
+ *   - pipelined requests (issue #29) are read back to back: each starts on
+ *     the wire exactly where the previous body ended, and an in-RAM body
+ *     holds exactly the wire bytes after its head.
  */
 #define _GNU_SOURCE
 #include "Amalgame_Net_Http.h"
@@ -156,16 +159,32 @@ int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     amalgame_net_http_body_spool_dir = spool_dir;
     amalgame_net_http_max_body = (flags & 4) ? 64 : 0;
 
-    /* The first request's head, for the framing oracle. */
-    const char* head_end = memmem(wire, off, "\r\n\r\n", 4);
+    /* Pipelining (issue #29): request i must be the bytes on the wire right
+     * after request i-1 (its head, then exactly Content-Length body bytes):
+     * nothing dropped, nothing read twice. `pos` is where it starts. */
+    size_t pos = 0;
     for (int i = 0; i < 4; i++) {
         int r = amalgame_h1_parse_request(c);
         if (r <= 0) break;
-        check_request(c, i == 0 && head_end ? wire : NULL, head_end ? head_end + 2 : NULL);
+        if (pos >= off) fail("parsed a request past the end of the wire bytes");
+        const char* head = wire + pos;
+        const char* head_end = memmem(head, off - pos, "\r\n\r\n", 4);
+        if (!head_end) fail("parsed a request whose head is not complete on the wire");
+        size_t ml = strlen(c->method);
+        if ((size_t)(head_end - head) <= ml || memcmp(head, c->method, ml) != 0 || head[ml] != ' ')
+            fail("pipelined request does not start where the previous one ended");
+        size_t body_at = (size_t)(head_end + 4 - wire);
+        int spooled = c->body_file && c->body_file[0];
+        size_t blen = spooled ? (size_t)c->body_file_len : (size_t)c->body_len;
+        if (body_at + blen > off) fail("body longer than the bytes on the wire");
+        if (!spooled && blen && memcmp(c->body, wire + body_at, blen) != 0)
+            fail("body bytes differ from the wire");
+        check_request(c, head, head_end + 2);
+        pos = body_at + blen;
         Amalgame_Net_Http_H1Conn_ResetForReuse(c);
         c->body_file = NULL; c->body_file_len = 0;
     }
-    close(sv[0]);
+    Amalgame_Net_Http_H1Conn_Close(c);   /* closes sv[0], forgets kept bytes */
     close(sv[1]);
     amalgame_net_http_body_spool_threshold = 0;
     amalgame_net_http_max_body = 0;

@@ -76,6 +76,15 @@
  * Declared as a [dependencies] entry in amalgame.toml so users
  * of net-http v0.9.1+ automatically pick up async v0.2.0+. */
 #include "Amalgame_Async.h"
+/* AMM phase 2 prototype (branch feature/amm-proto, not released): the
+ * async server loop opens a memory region per request through these
+ * hooks. An AMM build of the Amalgame reference server force-includes
+ * tools/amm-proto/amm_proto.h, which defines them; everywhere else they
+ * compile to nothing. */
+#ifndef AMM_REQUEST_BEGIN
+  #define AMM_REQUEST_BEGIN() ((void*) 0)
+  #define AMM_REQUEST_END(r)  ((void) (r))
+#endif
 /* v0.6.0: pthread for Http1.ServeMt — one worker thread per accepted
  * connection. GC_pthread_create wraps pthread_create with the bdwgc
  * thread-registration dance so locals on the worker stack stay
@@ -4408,15 +4417,22 @@ static void* amalgame_h1_async_conn_fn(void* env, void* arg) {
     int keep_alive_enabled =
         ctx->config ? (ctx->config->idle_timeout_sec > 0) : 1;
     while (1) {
+        /* AMM phase 2 prototype: one region per request, from the parse
+         * to the reset (no-op outside an AMM build, see the top of
+         * this file). The response is sent before the handler returns. */
+        void* amm_region = AMM_REQUEST_BEGIN();
         int p = amalgame_h1_parse_request(conn);
-        if (p <= 0) break;
+        if (p <= 0) { AMM_REQUEST_END(amm_region); break; }
         conn->keep_alive =
             keep_alive_enabled ? amalgame_h1_request_keep_alive(conn) : 0;
         AmalgameClosure_call1(ctx->handler, (void*) conn);
-        if (!conn->keep_alive) break;
         /* ResetForReuse preserves fd + config + keep_alive — size
-         * limits apply to every request on the connection. */
+         * limits apply to every request on the connection. It also
+         * drops the conn's pointers to this request's strings. */
+        int keep = conn->keep_alive;
         Amalgame_Net_Http_H1Conn_ResetForReuse(conn);
+        AMM_REQUEST_END(amm_region);
+        if (!keep) break;
     }
     /* v0.9.5: splice this conn out of the live registry BEFORE we
      * close the socket. After this point the shutdown sweep won't

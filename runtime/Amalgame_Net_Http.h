@@ -2770,6 +2770,12 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
      * buffer note below). Nothing points into buf after return: method,
      * target, headers, body and pending bytes are all copied out. */
     char sbuf[AMALGAME_H1_FIRST_BUF + 1];
+    /* v0.34.2: the GC scans this frame conservatively while the parser
+     * waits for the next request on an idle keep-alive connection. Left
+     * uninitialised, the buffer held stale pointers from the previous
+     * handler's frames and kept that request's objects alive (~20 per
+     * request, measured). Zeroing 4 KiB costs far less than a request. */
+    memset(sbuf, 0, sizeof sbuf);
     char* buf = sbuf;
     int cap = AMALGAME_H1_FIRST_BUF;
     int total = 0;
@@ -3713,6 +3719,14 @@ static inline void Amalgame_Net_Http_H1Conn_ResetForReuse(AmalgameH1Conn* c) {
     c->version       = NULL;
     c->body          = NULL;
     c->body_len      = 0;
+    /* v0.34.2: drop the previous request's header pointers too. Only
+     * header_count was reset, so a keep-alive connection kept the last
+     * request's header strings reachable (measured: 2 objects per read
+     * request, 8 per write request, until the next request). */
+    for (int32_t hi = 0; hi < c->header_count && hi < AMALGAME_H1_MAX_HEADERS; hi++) {
+        c->headers[hi].name  = NULL;
+        c->headers[hi].value = NULL;
+    }
     c->header_count  = 0;
     c->response_sent = 0;
     c->streaming     = 0;

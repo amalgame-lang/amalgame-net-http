@@ -2579,6 +2579,188 @@ static inline char* amalgame_h1_find_crlf(char* p, char* end) {
     return NULL;
 }
 
+/* ── v0.34.1 (issue #29): bytes carried over to the next request ──────
+ * A client may send the next request in the same TCP segment as the
+ * current one (pipelining, or a fast keep-alive client: "POST + body" and
+ * "GET" together). The bytes read past the end of the request just parsed
+ * are the start of the next one (RFC 9112 §9.3.2); they were dropped.
+ *
+ * They are kept OUTSIDE AmalgameH1Conn, in this side table keyed by the
+ * connection pointer + its fd, so the struct layout does not change. An
+ * object precompiled against an older header (old accept functions,
+ * allocating the old sizeof(AmalgameH1Conn)) therefore mixes safely with
+ * this one: old code never looks at the table and keeps the old behaviour
+ * (pipelined bytes dropped), it never reads or writes past a conn.
+ *
+ * - External weak linkage: every translation unit shares one table (same
+ *   pattern as amalgame_net_http_max_body, v0.27.2).
+ * - A spinlock guards it (ServeMt / ServePool run several threads); the
+ *   live-entry count is read first without the lock, so a server whose
+ *   clients do not pipeline never takes the lock.
+ * - Entries are dense in [0, live): lookups scan only the live entries.
+ *   An entry exists only between the parse that over-read and the next
+ *   parse on that connection (while the handler runs).
+ * - The bytes are plain malloc memory, freed when taken back or dropped.
+ *   The key is stored complemented so the collector does not see a
+ *   pointer to the conn in the table (a leaked entry never retains it).
+ * - Bounded: at most AMALGAME_H1_RECV_BUF bytes per entry (only the head
+ *   read can over-read), AMALGAME_H1_CARRY_SLOTS entries (when full, the
+ *   oldest is evicted) and AMALGAME_H1_CARRY_MAX_BYTES bytes in all (past
+ *   that, new bytes are not kept). Losing an entry only brings back the
+ *   old behaviour for that connection.
+ * - H1Conn_Close drops the connection's entry; the accept functions drop
+ *   any entry left for a recycled conn address. An entry also matches only
+ *   the same fd AND the same peer "ip:port" (remote_addr, set at accept),
+ *   so even an entry left behind by a close path that does not drop it
+ *   (a stale object's old H1Conn_Close, user code closing RawFd itself)
+ *   can only reach a later connection from the same client address and
+ *   port on the same fd, never another client. Such leftovers are bounded
+ *   by the caps above. */
+#ifndef AMALGAME_H1_CARRY_SLOTS
+#define AMALGAME_H1_CARRY_SLOTS     4096
+#endif
+#ifndef AMALGAME_H1_CARRY_MAX_BYTES
+#define AMALGAME_H1_CARRY_MAX_BYTES (64L * 1024 * 1024)
+#endif
+
+typedef struct amalgame_h1_carry_slot {
+    uintptr_t key;      /* ~(uintptr_t) conn */
+    int       fd;
+    uint64_t  peer;     /* hash of remote_addr ("ip:port") */
+    int32_t   len;
+    char*     data;     /* malloc */
+    uint64_t  seq;      /* insertion order, for eviction */
+} amalgame_h1_carry_slot;
+
+amalgame_h1_carry_slot amalgame_h1_carry_tab[AMALGAME_H1_CARRY_SLOTS] __attribute__((weak));
+int      amalgame_h1_carry_live  __attribute__((weak)) = 0;
+int      amalgame_h1_carry_spin  __attribute__((weak)) = 0;
+long     amalgame_h1_carry_bytes __attribute__((weak)) = 0;
+uint64_t amalgame_h1_carry_seq   __attribute__((weak)) = 0;
+
+static inline void amalgame_h1_carry_lock(void) {
+    while (__atomic_exchange_n(&amalgame_h1_carry_spin, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&amalgame_h1_carry_spin, __ATOMIC_RELAXED)) { }
+    }
+}
+static inline void amalgame_h1_carry_unlock(void) {
+    __atomic_store_n(&amalgame_h1_carry_spin, 0, __ATOMIC_RELEASE);
+}
+
+/* Remove slot i (lock held); returns its data, *len set. */
+static inline char* amalgame_h1_carry_remove_at(int i, int32_t* len) {
+    char* d = amalgame_h1_carry_tab[i].data;
+    if (len) *len = amalgame_h1_carry_tab[i].len;
+    amalgame_h1_carry_bytes -= amalgame_h1_carry_tab[i].len;
+    int last = amalgame_h1_carry_live - 1;
+    if (i != last) amalgame_h1_carry_tab[i] = amalgame_h1_carry_tab[last];
+    memset(&amalgame_h1_carry_tab[last], 0, sizeof(amalgame_h1_carry_slot));
+    __atomic_store_n(&amalgame_h1_carry_live, last, __ATOMIC_RELEASE);
+    return d;
+}
+
+/* FNV-1a of the peer "ip:port" captured at accept (empty for a socketpair). */
+static inline uint64_t amalgame_h1_carry_peer(AmalgameH1Conn* c) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char* p = c->remote_addr; p < c->remote_addr + sizeof(c->remote_addr) && *p; p++)
+        h = (h ^ (unsigned char)*p) * 1099511628211ULL;
+    return h;
+}
+
+/* Index of the entry for (c, fd, peer), or -1 (lock held). */
+static inline int amalgame_h1_carry_find(AmalgameH1Conn* c, int fd) {
+    uint64_t peer = amalgame_h1_carry_peer(c);
+    uintptr_t key = ~(uintptr_t) c;
+    for (int i = 0; i < amalgame_h1_carry_live; i++)
+        if (amalgame_h1_carry_tab[i].key == key && amalgame_h1_carry_tab[i].fd == fd
+            && amalgame_h1_carry_tab[i].peer == peer) return i;
+    return -1;
+}
+
+/* Take back the bytes kept for c (NULL when none). The caller frees them. */
+static inline char* amalgame_h1_carry_take(AmalgameH1Conn* c, int32_t* len) {
+    *len = 0;
+    if (__atomic_load_n(&amalgame_h1_carry_live, __ATOMIC_ACQUIRE) == 0) return NULL;
+    char* d = NULL;
+    amalgame_h1_carry_lock();
+    int i = amalgame_h1_carry_find(c, c->fd);
+    if (i >= 0) d = amalgame_h1_carry_remove_at(i, len);
+    amalgame_h1_carry_unlock();
+    return d;
+}
+
+/* Forget what is kept for c (connection closed, or a new conn at a
+ * recycled address). Matches the pointer whatever the fd. */
+static inline void amalgame_h1_carry_drop(AmalgameH1Conn* c) {
+    if (__atomic_load_n(&amalgame_h1_carry_live, __ATOMIC_ACQUIRE) == 0) return;
+    uintptr_t key = ~(uintptr_t) c;
+    char* freed[4]; int nf = 0;
+    amalgame_h1_carry_lock();
+    for (int i = 0; i < amalgame_h1_carry_live && nf < 4; ) {
+        if (amalgame_h1_carry_tab[i].key == key) freed[nf++] = amalgame_h1_carry_remove_at(i, NULL);
+        else i++;
+    }
+    amalgame_h1_carry_unlock();
+    for (int i = 0; i < nf; i++) free(freed[i]);
+}
+
+/* Keep the `n` bytes at `p`, read past the end of the request just parsed,
+ * for the next amalgame_h1_parse_request on c. They are lost (the old
+ * behaviour) only when malloc fails or a bound above is reached. */
+static inline void amalgame_h1_keep_carry(AmalgameH1Conn* c, const char* p, int n) {
+    if (n <= 0 || n > AMALGAME_H1_RECV_BUF) return;
+    char* d = (char*) malloc((size_t) n);
+    if (!d) return;
+    memcpy(d, p, (size_t) n);
+    char* old = NULL; char* evicted = NULL;
+    amalgame_h1_carry_lock();
+    int i = amalgame_h1_carry_find(c, c->fd);
+    if (i >= 0) old = amalgame_h1_carry_remove_at(i, NULL);
+    if (amalgame_h1_carry_bytes + n > AMALGAME_H1_CARRY_MAX_BYTES) {
+        amalgame_h1_carry_unlock();
+        free(old); free(d);
+        return;
+    }
+    if (amalgame_h1_carry_live >= AMALGAME_H1_CARRY_SLOTS) {
+        int oldest = 0;
+        for (int j = 1; j < amalgame_h1_carry_live; j++)
+            if (amalgame_h1_carry_tab[j].seq < amalgame_h1_carry_tab[oldest].seq) oldest = j;
+        evicted = amalgame_h1_carry_remove_at(oldest, NULL);
+    }
+    amalgame_h1_carry_slot* s = &amalgame_h1_carry_tab[amalgame_h1_carry_live];
+    s->key  = ~(uintptr_t) c;
+    s->fd   = c->fd;
+    s->peer = amalgame_h1_carry_peer(c);
+    s->len  = n;
+    s->data = d;
+    s->seq  = ++amalgame_h1_carry_seq;
+    amalgame_h1_carry_bytes += n;
+    __atomic_store_n(&amalgame_h1_carry_live, amalgame_h1_carry_live + 1, __ATOMIC_RELEASE);
+    amalgame_h1_carry_unlock();
+    free(old); free(evicted);
+}
+
+/* Move the bytes kept for c into the head buffer (`*buf`, capacity
+ * `*cap`), switching to a heap buffer of AMALGAME_H1_RECV_BUF when they do
+ * not fit the stack one. Returns the number of bytes moved (0 when none),
+ * -1 on allocation failure. */
+static inline int amalgame_h1_take_carry(AmalgameH1Conn* c, char** buf, int* cap) {
+    int32_t n = 0;
+    char* src = amalgame_h1_carry_take(c, &n);
+    if (!src) return 0;
+    if (n <= 0 || n > AMALGAME_H1_RECV_BUF) { free(src); return n <= 0 ? 0 : -1; }
+    if (n > *cap) {
+        char* big = (char*)GC_MALLOC_ATOMIC(AMALGAME_H1_RECV_BUF + 1);
+        if (!big) { free(src); return -1; }
+        *buf = big;
+        *cap = AMALGAME_H1_RECV_BUF;
+    }
+    memcpy(*buf, src, (size_t)n);
+    (*buf)[n] = 0;
+    free(src);
+    return n;
+}
+
 static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
     /* v0.33.0: read into a 4 KiB buffer on the stack first and move to a
      * 64 KiB heap buffer only when the request line + headers do not fit.
@@ -2593,7 +2775,13 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
     int total = 0;
     char* eoh = NULL;
     i64 hdr_to_ms = amalgame_h1_async_header_timeout_ms(c);
-    for (;;) {
+    /* v0.34.1 (issue #29): start from the bytes the previous request on
+     * this connection read past its end (a pipelined request), and read
+     * the socket only if they do not hold a whole head. */
+    total = amalgame_h1_take_carry(c, &buf, &cap);
+    if (total < 0) return -1;
+    if (total > 0) eoh = strstr(buf, "\r\n\r\n");
+    while (!eoh) {
         if (total == cap) {
             if (cap >= AMALGAME_H1_RECV_BUF) break;      /* headers > 64 KB */
             char* big = (char*)GC_MALLOC_ATOMIC(AMALGAME_H1_RECV_BUF + 1);
@@ -2784,6 +2972,10 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
                 fclose(tf); unlink(tmpl); return -1;
             }
             written = copy;
+            /* v0.34.1 (issue #29): what follows the body is the next
+             * request; it was dropped. */
+            if ((long)body_in_buf > copy)
+                amalgame_h1_keep_carry(c, eoh + 4 + copy, body_in_buf - (int)copy);
         }
         i64 body_to_ms = amalgame_h1_async_body_timeout_ms(c);
         /* v0.29.6: HEAP, not stack. This buffer is only used on the
@@ -2839,6 +3031,11 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
             int copy = body_in_buf > content_length ? content_length : body_in_buf;
             memcpy(c->body, eoh + 4, copy);
             c->body_len = copy;
+            /* v0.34.1 (issue #29): bytes past the end of the body are the
+             * next request (pipelining); they were dropped, and the client
+             * waited for its second answer until it timed out. */
+            if (body_in_buf > copy)
+                amalgame_h1_keep_carry(c, eoh + 4 + copy, body_in_buf - copy);
         }
         i64 body_to_ms = amalgame_h1_async_body_timeout_ms(c);
         while (c->body_len < content_length) {
@@ -2858,7 +3055,13 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
          * fin (ingest audio, upload en continu) envoie ses premiers
          * octets dans la même lecture TCP que ses en-têtes. On les
          * garde ; H1Conn_Pending les rend au gestionnaire, qui les
-         * traite avant de passer au fd brut. */
+         * traite avant de passer au fd brut.
+         * v0.34.1 (issue #29): the same bytes are also kept as the start
+         * of the next request (GET + GET in one segment: the second GET
+         * was dropped by ResetForReuse). A streaming handler that consumes
+         * them and keeps the connection open sees no change: the next
+         * parse reads stream bytes either way (these first, then the
+         * socket) and fails on them as before. */
         int extra = total - (headers_len + 4);
         if (extra > 0) {
             c->pending = (char*)GC_MALLOC_ATOMIC(extra + 1);
@@ -2867,6 +3070,7 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
                 c->pending[extra] = 0;
                 c->pending_len = extra;
             }
+            amalgame_h1_keep_carry(c, eoh + 4, extra);
         }
     }
     return 1;
@@ -2909,6 +3113,7 @@ static inline AmalgameH1Conn* Amalgame_Net_Http_H1Server_Accept(
      * the dual-stack socket) is normalized back to plain IPv4 so
      * RemoteAddr semantics are unchanged for IPv4 clients. */
     amalgame_net_http_peer_str(&ss, c->remote_addr, sizeof(c->remote_addr));
+    amalgame_h1_carry_drop(c);   /* v0.34.1: nothing left from a recycled conn address */
     return c;
 }
 
@@ -3378,6 +3583,8 @@ static inline i64 Amalgame_Net_Http_H1Conn_RespondFileRange(AmalgameH1Conn* c,
 
 static inline void Amalgame_Net_Http_H1Conn_Close(AmalgameH1Conn* c) {
     if (!c) return;
+    /* v0.34.1 (issue #29): forget bytes kept for a next request. */
+    amalgame_h1_carry_drop(c);
     /* v0.10.0: TLS shutdown before the bare fd close so the peer
      * gets a clean close-notify alert. SSL_shutdown is best-effort —
      * we don't reblock waiting for the peer's response (matches the
@@ -3802,6 +4009,7 @@ static inline AmalgameH1Conn* Amalgame_Net_Http_HttpsH1Server_Accept(
     memset(c, 0, sizeof(*c));
     c->fd  = cfd;
     c->ssl = ssl;
+    amalgame_h1_carry_drop(c);   /* v0.34.1: nothing left from a recycled conn address */
     /* v0.21.0: dual-stack peer; v4-mapped IPv6 normalized back to IPv4. */
     amalgame_net_http_peer_str(&addr, c->remote_addr, sizeof(c->remote_addr));
     return c;
@@ -4253,6 +4461,7 @@ static void* amalgame_h1_async_accept_fn(void* env, void* arg) {
         memset(c, 0, sizeof(*c));
         c->fd = cfd;
         c->async_io = 1;
+        amalgame_h1_carry_drop(c);   /* v0.34.1: nothing left from a recycled conn address */
         /* v0.21.0: dual-stack peer; v4-mapped IPv6 normalized to IPv4. */
         amalgame_net_http_peer_str(&addr, c->remote_addr, sizeof(c->remote_addr));
 

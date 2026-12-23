@@ -529,9 +529,32 @@ fi
 HP_OUT=$("$BUILD_DIR/h1_parse_test")
 echo "$HP_OUT"
 if echo "$HP_OUT" | grep -q "^PASS$"; then
-    echo -e "${GREEN}PASS${NC} (request line, field lines, NUL / bare CR / LF, header cap, keep-alive BodyFile, body cap)"
+    echo -e "${GREEN}PASS${NC} (request line, field lines, NUL / bare CR / LF, header cap, keep-alive BodyFile, body cap, pipelining)"
 else
     echo -e "${RED}FAIL${NC} (h1 request-head parsing)"
+    exit 1
+fi
+
+# ── v0.34.1: HTTP/1.1 pipelining over real TCP / TLS (issue #29) ──
+echo -e "\n── HTTP/1.1 pipelining e2e (h1_pipelining_test.c) ──"
+cc_quiet 8 gcc -O2 -Iruntime -I"$RUNTIME_DIR" -I"$ASYNC_RUNTIME_DIR" -I"$TLS_RUNTIME_DIR" \
+    tests/h1_pipelining_test.c -lgc -lssl -lcrypto -lpthread -o "$BUILD_DIR/h1_pipelining_test"
+if [ ! -x "$BUILD_DIR/h1_pipelining_test" ]; then
+    echo -e "${RED}FAIL${NC} (h1 pipelining test build)"
+    exit 1
+fi
+PIPE_CERT_ARGS=""
+if command -v openssl >/dev/null 2>&1 && openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+        -keyout "$BUILD_DIR/pipe_key.pem" -out "$BUILD_DIR/pipe_cert.pem" \
+        -subj "/CN=localhost" >/dev/null 2>&1; then
+    PIPE_CERT_ARGS="$BUILD_DIR/pipe_cert.pem $BUILD_DIR/pipe_key.pem"
+fi
+PL_OUT=$("$BUILD_DIR/h1_pipelining_test" $PIPE_CERT_ARGS 2>/dev/null | grep -E '^\[|^PASS$|^FAIL')
+echo "$PL_OUT"
+if echo "$PL_OUT" | grep -q "^PASS$"; then
+    echo -e "${GREEN}PASS${NC} (pipelined requests answered in order: ServeWith, ServeAsync, ServePool, HTTPS ServePool)"
+else
+    echo -e "${RED}FAIL${NC} (HTTP/1.1 pipelining)"
     exit 1
 fi
 

@@ -170,6 +170,15 @@ such, never silently ignored. `DownloadToFile` follows the same proxy.
   requests so a stale client gets cleaned up after that interval.
   `Http1.Serve` (no config) keeps the legacy one-request-per-conn
   behavior — opt-in via `Http1.ServeWith` + non-zero `idle_timeout_sec`.
+- ✅ **HTTP/1.1 pipelining** (issue #29): requests a client sends back
+  to back on a keep-alive connection (several in one TCP segment) are
+  all answered, in order, by every keep-alive serve loop (`ServeWith`,
+  `ServeMtWith`, `ServePool`, `ServeAsync[With]`, HTTPS `ServeConn` /
+  `ServePool`).
+  The bytes read past the end of a request are kept for the next one;
+  they never exceed the 64 KiB head buffer, and a pipelined head over
+  that size (or over `max_header_bytes`) closes the connection like
+  any oversized head.
 - ✅ **WebSocket frame rules (RFC 6455)**: `WsConn.ReceiveText`
   reassembles fragmented messages (PING / PONG allowed between
   fragments) and fails the connection — a Close frame with the status

@@ -4427,6 +4427,7 @@ typedef struct amalgame_h1_amm_entry {
     AmalgameFiber*                fiber;
     AmcRegion*                    region;
     struct amalgame_h1_amm_entry* next;
+    int                           adopted;   /* region owned by the request loop */
 } amalgame_h1_amm_entry;
 
 #define AMALGAME_H1_AMM_BUCKETS 256
@@ -4457,10 +4458,31 @@ static void* amalgame_h1_amm_provider(void) {
     if (!e) { amc_region_release(r); return NULL; }
     e->fiber = f;
     e->region = r;
+    e->adopted = 0;
     e->next = amalgame_h1_amm_tab[b];
     amalgame_h1_amm_tab[b] = e;
     amalgame_h1_amm_live++;
     return r;
+}
+
+/* AMM phase 7b prototype (request-lifetime contract): the request loop
+ * already holds a region for this request (AMM_REQUEST_BEGIN of an AMM
+ * prototype build, which the framework fills); `@amm` code gets that one,
+ * so the framework and the application share one request region. The
+ * loop releases it (AMM_REQUEST_END), not amalgame_h1_amm_request_end. */
+static inline void amalgame_h1_amm_adopt(AmalgameFiber* f, void* region) {
+    if (!region || !f || !amalgame_h1_amm_server_thread) return;
+    amalgame_h1_amm_entry* e = amalgame_h1_amm_spare;
+    if (e) amalgame_h1_amm_spare = e->next;
+    else e = (amalgame_h1_amm_entry*) malloc(sizeof(*e));
+    if (!e) return;
+    unsigned b = amalgame_h1_amm_bucket(f);
+    e->fiber = f;
+    e->region = (AmcRegion*) region;
+    e->adopted = 1;
+    e->next = amalgame_h1_amm_tab[b];
+    amalgame_h1_amm_tab[b] = e;
+    amalgame_h1_amm_live++;
 }
 
 /* End of a request on fiber `f`: release its region, if it has one. */
@@ -4471,7 +4493,7 @@ static inline void amalgame_h1_amm_request_end(AmalgameFiber* f) {
         amalgame_h1_amm_entry* e = *pp;
         if (e->fiber != f) continue;
         *pp = e->next;
-        amc_region_release(e->region);
+        if (!e->adopted) amc_region_release(e->region);
         e->region = NULL;
         e->fiber = NULL;
         e->next = amalgame_h1_amm_spare;
@@ -4488,6 +4510,7 @@ static inline void amalgame_h1_amm_install(void) {
 #else
 #define amalgame_h1_amm_request_end(f) ((void) (f))
 #define amalgame_h1_amm_install()      ((void) 0)
+#define amalgame_h1_amm_adopt(f, r)    ((void) (f), (void) (r))
 #endif
 
 static void* amalgame_h1_async_conn_fn(void* env, void* arg) {
@@ -4516,8 +4539,13 @@ static void* amalgame_h1_async_conn_fn(void* env, void* arg) {
          * to the reset (no-op outside an AMM build, see the top of
          * this file). The response is sent before the handler returns. */
         void* amm_region = AMM_REQUEST_BEGIN();
+        amalgame_h1_amm_adopt(conn->async_fiber, amm_region);
         int p = amalgame_h1_parse_request(conn);
-        if (p <= 0) { AMM_REQUEST_END(amm_region); break; }
+        if (p <= 0) {
+            amalgame_h1_amm_request_end(conn->async_fiber);
+            AMM_REQUEST_END(amm_region);
+            break;
+        }
         conn->keep_alive =
             keep_alive_enabled ? amalgame_h1_request_keep_alive(conn) : 0;
         AmalgameClosure_call1(ctx->handler, (void*) conn);
@@ -4526,9 +4554,9 @@ static void* amalgame_h1_async_conn_fn(void* env, void* arg) {
          * drops the conn's pointers to this request's strings. */
         int keep = conn->keep_alive;
         Amalgame_Net_Http_H1Conn_ResetForReuse(conn);
-        AMM_REQUEST_END(amm_region);
         /* AMM phase 5: the request region of `@amm` code, if any */
         amalgame_h1_amm_request_end(conn->async_fiber);
+        AMM_REQUEST_END(amm_region);
         if (!keep) break;
     }
     /* v0.9.5: splice this conn out of the live registry BEFORE we

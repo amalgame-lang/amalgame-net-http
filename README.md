@@ -117,6 +117,89 @@ Basic`; a refusal is reported (`proxy refused the tunnel (407)`). Only
 `http://` proxies are supported: `socks5://` or `https://` is reported as
 such, never silently ignored. `DownloadToFile` follows the same proxy.
 
+### WebSocket sessions (v0.35.0)
+
+For servers that keep many long-lived WebSocket connections (device
+gateways, chargers, IoT, chat): `WsOptions` + `WsSessions`, one fiber per
+connection on one OS thread (Linux, epoll), or one thread per connection.
+
+```amalgame
+import Amalgame.Net.Http
+import Amalgame.Async
+
+let acceptor = (h: AmalgameWsHandshake) => {
+    // runs BEFORE the 101: path, query, any header, Basic credentials,
+    // client certificate, offered subprotocols
+    let id: string = WsHandshake.LastPathSegment(h)          // /ocpp/CP001 -> CP001
+    if (WsHandshake.BasicUser(h) != id || WsHandshake.BasicPassword(h) != "s3cret") {
+        return 401                                           // + WWW-Authenticate
+    }
+    return 0                                                 // accept
+}
+
+let handler = (s: AmalgameWsSession) => {
+    while (!WsSession.IsClosed(s)) {
+        let msg: string = WsSession.ReceiveText(s, 30000)    // timeout in ms
+        if (WsSession.TimedOut(s)) { WsSession.Ping(s, ""); continue }
+        if (WsSession.LastStatus(s) != 0) { break }           // closed / protocol error
+        WsSession.SendText(s, msg)
+    }
+    return 0
+}
+
+let opts = WsOptions.New(9000)
+WsOptions.WithProtocols(opts, "ocpp2.1,ocpp2.0.1,ocpp1.6")  // server preference order
+WsOptions.WithRequireProtocol(opts, true)                   // none in common -> 400
+WsOptions.WithAcceptor(opts, acceptor)
+// WsOptions.WithTls(opts, "cert.pem", "key.pem")           // wss://
+// WsOptions.WithClientCa(opts, "ca.pem", 2)                // client certificates required
+WsSessions.ServeAsync(opts, handler)
+```
+
+- **Before the upgrade** (`WsHandshake`): `Path`, `Query`, `Target`,
+  `Header(name)`, `RemoteAddr`, `BasicUser` / `BasicPassword`,
+  `LastPathSegment`, `OfferedProtocols`, `Offers(p)`, `SelectProtocol(p)`
+  (overrides the default choice: the first protocol of the server list the
+  client offers), `AddResponseHeader(name, value)`, `IsTls`,
+  `PeerCertSubject` / `PeerCertCommonName` / `PeerCertVerified`. The
+  acceptor returns `0` to accept or an HTTP status (400, 401, 403, 404,
+  429, 503...) to refuse. Without an acceptor every well-formed upgrade is
+  accepted. The server itself answers 400 to a malformed upgrade, 405 to
+  a non-GET, 426 to a `Sec-WebSocket-Version` other than 13, 403 to an
+  Origin outside `WithOrigins`, 503 past `WithMaxConnections`.
+- **After it** (`WsSession`): `ReceiveText(s, timeoutMs)` returns the next
+  text message or `""` with `LastStatus` 1 (timeout: a frame received in
+  part is kept, the next call resumes it), 2 (closed: `CloseCode()` has
+  the peer's code) or 3 (protocol error, answered with Close 1002 / 1007 /
+  1009); PINGs are answered; binary messages are skipped. `SendText` can
+  be called from several fibers or threads at once: frames never
+  interleave. `Ping`, `Close(code, reason)`, `Id`, `Subprotocol`, `Path`,
+  `RemoteAddr`, `PeerCertCommonName`, `MillisSinceLastReceive`,
+  `ReceivedMessages` / `SentMessages`, `Sleep(ms)` (a fiber sleep in
+  async mode, a thread sleep otherwise), `Handshake` (all the upgrade
+  data), `Conn` (the `WsConn` of the older API).
+- **Servers** (`WsSessions`): `ServeAsync(opts, handler)` serves until
+  SIGTERM / SIGINT / `Http1.RequestShutdown()` (then wakes every
+  connection fiber); `SpawnAsync(opts, handler)` only starts the accept
+  fiber and returns, so the same scheduler can run other fibers, such as
+  an HTTP API started with **`Http1.SpawnAsync(port, cfg, handler)`**;
+  run `Async.SchedulerRun()` yourself. `ServeThreads(opts, handler)`
+  serves with one thread per connection (any POSIX system).
+  `ActiveCount()` and `Find(id)` (reach an open session from elsewhere to
+  push a message).
+- Async mode reads park the fiber on epoll; a writer never registers the
+  socket with epoll (amalgame-async keeps one waiter per descriptor, owned
+  by the reading fiber): on a full socket buffer it polls and sleeps
+  1-2 ms. Each connection costs a 64 KiB fiber stack plus its buffers.
+  The TLS handshake runs inside the connection's fiber or thread, bounded
+  by `WithHandshakeTimeoutMs` (10 s default).
+- Options: `WithProtocols`, `WithRequireProtocol`, `WithOrigins`,
+  `WithTls`, `WithClientCa(caFile, mode)` (0 off, 1 optional, 2
+  required), `WithTlsMinVersion(12|13)`, `WithHandshakeTimeoutMs`,
+  `WithWriteTimeoutMs`, `WithMaxConnections`, `WithMaxMessageBytes`,
+  `WithBacklog` (1024 default), `WithAcceptor`, `WithQuiet`.
+- Not on Windows yet (the functions exist and return an error).
+
 ## Classes
 
 | Class | Purpose |

@@ -6449,4 +6449,10 @@ static code_string amalgame_nh_header_block(AmalgameMap* m, code_string default_
 }
 #endif /* AMALGAME_COLLECTIONS_H */
 
+/* v0.35.0: WebSocket sessions — WsOptions / WsHandshake / WsSession /
+ * WsSessions (acceptor before the 101, path + headers + Basic auth +
+ * client certificate, subprotocol choice, receive with timeout, fiber
+ * server). Additive: see the sub-header. */
+#include "Amalgame_Net_Http_WsSession.h"
+
 #endif /* AMALGAME_NET_HTTP_H */

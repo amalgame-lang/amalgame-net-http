@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        amc-tag: [v0.8.58]
+        amc-tag: [v0.8.58, v0.9.5]
     steps:
       - uses: actions/checkout@v4
 
@@ -53,6 +53,19 @@ jobs:
           mkdir -p ../amalgame-tls
           cp -r amalgame-tls-sibling/* ../amalgame-tls/
           ls ../amalgame-tls/runtime/
+
+      # v0.35.0: the Amalgame-level WsSessions test builds through the package
+      # cache like a user project; amalgame-tls needs amalgame-crypto there.
+      - name: Checkout amalgame-crypto (dep of amalgame-tls)
+        uses: actions/checkout@v4
+        with:
+          repository: amalgame-lang/amalgame-crypto
+          ref: v0.9.0
+          path: amalgame-crypto-sibling
+      - name: Stage amalgame-crypto at sibling path
+        run: |
+          mkdir -p ../amalgame-crypto
+          cp -r amalgame-crypto-sibling/* ../amalgame-crypto/
 
       - name: Download amc ${{ matrix.amc-tag }}
         run: |

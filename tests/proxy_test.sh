@@ -28,6 +28,18 @@ TLS_RT="${TLS_RT:-$(ls -d "$HOME/.amalgame/packages/github.com/amalgame-lang/ama
 [ -s "${FACADE_O:-}" ] || { echo "FACADE_O introuvable"; exit 1; }
 command -v openssl >/dev/null 2>&1 || { echo "[SKIP] openssl absent"; exit 0; }
 command -v python3 >/dev/null 2>&1 || { echo "[SKIP] python3 absent"; exit 0; }
+# v0.36.1: the ports must be free. A server left over from another run (the
+# HTTP server of case 7 outlived every run before v0.36.1) answers in place
+# of ours : case 7 then got a 404 from a server whose directory was gone.
+busy=$(python3 -c '
+import socket
+for p in range(18491, 18496):
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try: s.bind(("127.0.0.1", p))
+    except OSError: print(p, end=" ")
+    finally: s.close()
+')
+[ -z "$busy" ] || { echo "[FAIL] ports already in use: $busy(a server left over from another run?)"; exit 1; }
 
 B="$(mktemp -d)"; PIDS=""
 trap 'for p in $PIDS; do kill "$p" 2>/dev/null || true; done; rm -rf "$B"' EXIT
@@ -112,7 +124,10 @@ python3 "$B/proxy.py" 18492 "$B/auth.log" auth >/dev/null 2>&1 & PIDS="$PIDS $!"
 python3 "$B/proxy.py" 18493 "$B/mitm.log" mitm "$B/other.crt" "$B/other.key" >/dev/null 2>&1 & PIDS="$PIDS $!"
 openssl s_server -quiet -www -accept 18494 -cert "$B/localhost.crt" -key "$B/localhost.key" >/dev/null 2>&1 & PIDS="$PIDS $!"
 mkdir -p "$B/www" && echo "proxied-ok" > "$B/www/index.html"
-( cd "$B/www" && python3 -m http.server 18495 --bind 127.0.0.1 >/dev/null 2>&1 ) & PIDS="$PIDS $!"
+# Started directly (not in a "( cd ... && python3 ... ) &" subshell) so that
+# $! is the server itself and the trap stops it ; killing the subshell left
+# python3 running, still bound to 18495 and serving a deleted directory.
+python3 -m http.server 18495 --bind 127.0.0.1 --directory "$B/www" >/dev/null 2>&1 & PIDS="$PIDS $!"
 sleep 1
 
 SRC="facade.am cookie.am http_request.am http_response.am http_parser.am http_server.am http_client.am multipart.am sse.am"

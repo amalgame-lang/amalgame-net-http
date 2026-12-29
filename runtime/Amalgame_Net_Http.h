@@ -279,7 +279,31 @@ static inline int amsock_set_nonblock(int fd) {
  * silent no-op via the #ifdef.
  * ──────────────────────────────────────────────────────────────── */
 
-static volatile sig_atomic_t amalgame_net_http_stopping = 0;
+/* v0.36.0: ONE stop flag per process. Until v0.35.0 this was
+ * `static volatile sig_atomic_t amalgame_net_http_stopping`: this
+ * header is compiled into every package object that uses net-http
+ * (the app, amalgame-web's MosaicServer, amalgame-ev-ocpp's CSMS...),
+ * so each had its own flag, its own listener registry and its own
+ * "installed" guard. A SIGTERM reaching the handler of one package set
+ * only that package's flag: servers started from another package
+ * never stopped. The flag, the listener registry and the handler
+ * bookkeeping are now weak external definitions, merged into one
+ * instance at link time (same scheme as amalgame_net_http_max_body,
+ * v0.27.2). The old name stays usable from C as a macro.
+ *
+ * Objects compiled against an older header keep their own static
+ * flag and handler and behave as before; they do not see this flag. */
+volatile sig_atomic_t amalgame_net_http_stop_flag __attribute__((weak)) = 0;
+#define amalgame_net_http_stopping amalgame_net_http_stop_flag
+/* A SIGTERM / SIGINT arrived (set even when the stop is deferred). */
+volatile sig_atomic_t amalgame_net_http_signal_seen __attribute__((weak)) = 0;
+/* Http1.DeferSignalStop(true): the handler only records the signal
+ * (signal_seen); whoever deferred runs its own graceful stop, then
+ * calls Http1.RequestShutdown(). A second signal stops at once. */
+volatile sig_atomic_t amalgame_net_http_signal_defer __attribute__((weak)) = 0;
+/* Http1.SetReusePort(false): listeners opened afterwards no longer set
+ * SO_REUSEPORT (default on, see amalgame_net_http_set_reuseport). */
+int amalgame_net_http_reuseport_off __attribute__((weak)) = 0;
 
 /* ── Connection-level cap (v0.20.0) ────────────────────────────────
  * A process-wide ceiling on concurrently-served connections, across all
@@ -352,9 +376,29 @@ static inline void amalgame_net_http_conn_release(void) {
 }
 
 #define AMALGAME_NH_MAX_LISTEN_FDS 8
-static int amalgame_net_http_listen_fds[AMALGAME_NH_MAX_LISTEN_FDS];
-static int amalgame_net_http_listen_fd_count = 0;
+/* Shared by every unit (weak, v0.36.0): the handler installed by any
+ * package must reach the listeners opened by all of them. */
+int amalgame_net_http_listen_fds[AMALGAME_NH_MAX_LISTEN_FDS] __attribute__((weak));
+int amalgame_net_http_listen_fd_count __attribute__((weak)) = 0;
 
+/* Handler bookkeeping, shared too: the handler net-http installed last
+ * (to recognise it from any unit) and the handlers it replaced, called
+ * after it (chaining), so a handler installed before net-http's keeps
+ * running whatever the order of installation. */
+#ifdef _WIN32
+typedef void (*amalgame_nh_sigfn)(int);
+amalgame_nh_sigfn amalgame_net_http_sig_ours __attribute__((weak)) = 0;
+amalgame_nh_sigfn amalgame_net_http_prev_term __attribute__((weak)) = 0;
+amalgame_nh_sigfn amalgame_net_http_prev_int  __attribute__((weak)) = 0;
+#else
+void (*amalgame_net_http_sig_ours)(int, siginfo_t*, void*) __attribute__((weak)) = 0;
+struct sigaction amalgame_net_http_prev_term __attribute__((weak));
+struct sigaction amalgame_net_http_prev_int  __attribute__((weak));
+#endif
+volatile sig_atomic_t amalgame_net_http_sig_depth __attribute__((weak)) = 0;
+int amalgame_net_http_sig_lock __attribute__((weak)) = 0;
+
+/* Stop now: raise the flag and wake every blocking accept(). */
 static void amalgame_net_http_sig_handler(int sig) {
     (void) sig;
     amalgame_net_http_stopping = 1;
@@ -370,6 +414,47 @@ static void amalgame_net_http_sig_handler(int sig) {
         }
     }
 }
+
+/* A real SIGTERM / SIGINT: record it, stop unless deferred (or on the
+ * second signal), then run the handler net-http replaced, if any. */
+static void amalgame_net_http_on_signal(int sig) {
+    int again = amalgame_net_http_signal_seen;
+    amalgame_net_http_signal_seen = 1;
+    if (!amalgame_net_http_signal_defer || again)
+        amalgame_net_http_sig_handler(sig);
+}
+
+#ifdef _WIN32
+static void amalgame_net_http_sig_entry(int sig) {
+    /* The CRT resets the disposition before calling a handler. */
+    signal(sig, amalgame_net_http_sig_entry);
+    if (amalgame_net_http_sig_depth) return;
+    amalgame_net_http_sig_depth = 1;
+    amalgame_net_http_on_signal(sig);
+    amalgame_nh_sigfn prev = sig == SIGINT ? amalgame_net_http_prev_int
+                                           : amalgame_net_http_prev_term;
+    if (prev && prev != SIG_DFL && prev != SIG_IGN && prev != SIG_ERR)
+        prev(sig);
+    amalgame_net_http_sig_depth = 0;
+}
+#else
+static void amalgame_net_http_sig_entry(int sig, siginfo_t* info, void* uc) {
+    /* depth: a replaced handler that chains back to a net-http handler
+     * (of another unit) must neither loop nor count as a second signal. */
+    if (amalgame_net_http_sig_depth) return;
+    amalgame_net_http_sig_depth = 1;
+    amalgame_net_http_on_signal(sig);
+    struct sigaction* prev = sig == SIGINT ? &amalgame_net_http_prev_int
+                                           : &amalgame_net_http_prev_term;
+    if (prev->sa_flags & SA_SIGINFO) {
+        if (prev->sa_sigaction) prev->sa_sigaction(sig, info, uc);
+    } else if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN
+               && prev->sa_handler != NULL) {
+        prev->sa_handler(sig);
+    }
+    amalgame_net_http_sig_depth = 0;
+}
+#endif
 
 static void amalgame_net_http_register_listen_fd(int fd) {
     if (fd < 0) return;
@@ -394,33 +479,64 @@ static void amalgame_net_http_unregister_listen_fd(int fd) {
 
 /* Install the SIGTERM + SIGINT handler.  Idempotent — calling
  * this from every Serve* entry point is cheap and means the
- * application doesn't have to remember to opt in. */
+ * application doesn't have to remember to opt in.
+ *
+ * v0.36.0: process-wide. If a net-http handler (from any package) is
+ * already in place, nothing changes. Otherwise the handler found there
+ * (another library's, the application's, or an older net-http copy's)
+ * is kept and called after net-http's, so neither the order of
+ * installation nor the package that installs first matters. */
 static inline void Amalgame_Net_Http_InstallShutdownSignals(void) {
-    static int installed = 0;
-    if (installed) return;
+    while (__sync_lock_test_and_set(&amalgame_net_http_sig_lock, 1)) { /* spin */ }
 #ifdef _WIN32
     /* Windows has no sigaction/SIGPIPE. The CRT's signal() handles
      * SIGINT (Ctrl-C) and SIGTERM; that's enough for the graceful-stop
      * flag. Half-closed-socket writes return WSAECONNRESET rather than
      * raising a signal, so there's nothing to ignore. */
-    signal(SIGINT,  amalgame_net_http_sig_handler);
-    signal(SIGTERM, amalgame_net_http_sig_handler);
+    amalgame_nh_sigfn cur = signal(SIGTERM, amalgame_net_http_sig_entry);
+    if (amalgame_net_http_sig_ours == 0 || cur != amalgame_net_http_sig_ours) {
+        if (cur != amalgame_net_http_sig_entry) amalgame_net_http_prev_term = cur;
+        amalgame_nh_sigfn ci = signal(SIGINT, amalgame_net_http_sig_entry);
+        if (ci != amalgame_net_http_sig_entry) amalgame_net_http_prev_int = ci;
+        amalgame_net_http_sig_ours = amalgame_net_http_sig_entry;
+    } else {
+        signal(SIGTERM, cur);   /* already ours: put it back as it was */
+    }
 #else
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = amalgame_net_http_sig_handler;
-    sa.sa_flags   = SA_RESTART;
-    sigaction(SIGTERM, &sa, NULL);
-    sigaction(SIGINT,  &sa, NULL);
-    /* SIGPIPE: writes to a half-closed socket would otherwise kill
-     * the worker mid-handler.  We want EPIPE from write() instead. */
-    signal(SIGPIPE, SIG_IGN);
+    struct sigaction cur;
+    memset(&cur, 0, sizeof(cur));
+    sigaction(SIGTERM, NULL, &cur);
+    int ours = amalgame_net_http_sig_ours != 0 && (cur.sa_flags & SA_SIGINFO)
+               && cur.sa_sigaction == amalgame_net_http_sig_ours;
+    if (!ours) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = amalgame_net_http_sig_entry;
+        sa.sa_flags     = SA_RESTART | SA_SIGINFO;
+        sigemptyset(&sa.sa_mask);
+        struct sigaction old_term, old_int;
+        memset(&old_term, 0, sizeof(old_term));
+        memset(&old_int, 0, sizeof(old_int));
+        sigaction(SIGTERM, &sa, &old_term);
+        sigaction(SIGINT,  &sa, &old_int);
+        /* Keep what was there to chain to it (not a net-http handler
+         * of this unit: chaining to ourselves would run twice). */
+        if (!((old_term.sa_flags & SA_SIGINFO) && old_term.sa_sigaction == amalgame_net_http_sig_entry))
+            amalgame_net_http_prev_term = old_term;
+        if (!((old_int.sa_flags & SA_SIGINFO) && old_int.sa_sigaction == amalgame_net_http_sig_entry))
+            amalgame_net_http_prev_int = old_int;
+        amalgame_net_http_sig_ours = amalgame_net_http_sig_entry;
+        /* SIGPIPE: writes to a half-closed socket would otherwise kill
+         * the worker mid-handler.  We want EPIPE from write() instead. */
+        signal(SIGPIPE, SIG_IGN);
+    }
 #endif
-    installed = 1;
+    __sync_lock_release(&amalgame_net_http_sig_lock);
 }
 
-/* Returns true (1) once a SIGTERM/SIGINT has been observed.  Serve*
- * loops poll this before each accept() iteration. */
+/* Returns true (1) once the server is stopping (a SIGTERM / SIGINT
+ * that was not deferred, or Http1.RequestShutdown()).  Serve* loops
+ * poll this before each accept() iteration. */
 static inline code_bool Amalgame_Net_Http_IsStopping(void) {
     return amalgame_net_http_stopping ? 1 : 0;
 }
@@ -445,11 +561,35 @@ static inline void Amalgame_Net_Http_Http1_RequestShutdown(void) {
     Amalgame_Net_Http_RequestShutdown();
 }
 
+/* v0.36.0. A SIGTERM / SIGINT was received (also when the stop was
+ * deferred). */
+static inline code_bool Amalgame_Net_Http_Http1_SignalReceived(void) {
+    return amalgame_net_http_signal_seen ? 1 : 0;
+}
+/* v0.36.0. defer = true: from now on a SIGTERM / SIGINT only sets
+ * SignalReceived(); the caller runs its own graceful stop (refuse new
+ * work, finish or close what is in progress) and then calls
+ * Http1.RequestShutdown(), which stops every net-http server of the
+ * process. A second signal stops at once. Installs the handler. */
+static inline void Amalgame_Net_Http_Http1_DeferSignalStop(code_bool defer) {
+    amalgame_net_http_signal_defer = defer ? 1 : 0;
+    Amalgame_Net_Http_InstallShutdownSignals();
+}
+/* v0.36.0. Http1.SetReusePort(false): listeners opened afterwards do
+ * not set SO_REUSEPORT, so a second process on the same port fails
+ * with EADDRINUSE instead of sharing the connections. Leave it on for
+ * servers that open several listeners on one port on purpose (Mosaic
+ * ServeAsyncWorkers, zero-downtime restarts). */
+static inline void Amalgame_Net_Http_Http1_SetReusePort(code_bool on) {
+    amalgame_net_http_reuseport_off = on ? 0 : 1;
+}
+
 /* SO_REUSEPORT helper — silent no-op on platforms that don't
  * have it (which is essentially nothing built in the last
  * decade).  Called next to every SO_REUSEADDR. */
 static inline void amalgame_net_http_set_reuseport(int fd) {
 #ifdef SO_REUSEPORT
+    if (amalgame_net_http_reuseport_off) return;   /* Http1.SetReusePort(false) */
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 #else

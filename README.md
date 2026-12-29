@@ -200,6 +200,40 @@ WsSessions.ServeAsync(opts, handler)
   `WithBacklog` (1024 default), `WithAcceptor`, `WithQuiet`.
 - Not on Windows yet (the functions exist and return an error).
 
+### Stopping: SIGTERM / SIGINT (v0.36.0)
+
+Every `Serve*` installs a SIGTERM / SIGINT handler; the first signal
+stops every net-http server of the process (accept loops return,
+async connections are cancelled). `Http1.RequestShutdown()` does the
+same from code, `Http1.IsStopping()` tells whether it happened.
+
+- **One flag per process.** The flag, the listener list and the
+  handler are shared by the program and every package that uses
+  net-http (amalgame-web, amalgame-ev-ocpp...). Before v0.36.0 each
+  package had its own copy: a server started from one package did not
+  stop on a signal caught by the handler of another, so an app that
+  combined, say, a Mosaic server and an OCPP CSMS kept running after
+  SIGTERM.
+- **Other handlers keep running.** If a handler was installed before
+  net-http's (by the app or another library), net-http calls it after
+  its own; installing net-http's again after someone replaced it does
+  the same. The order of installation no longer matters.
+- **Deferred stop.** `Http1.DeferSignalStop(true)`: a signal only sets
+  `Http1.SignalReceived()`; the caller runs its own graceful stop
+  (refuse new work, finish or close what is in progress), then calls
+  `Http1.RequestShutdown()`, which stops all servers. A second signal
+  stops at once. amalgame-ev-ocpp's CSMS uses it.
+- **SO_REUSEPORT.** Listeners set SO_REUSEPORT (with SO_REUSEADDR) so
+  that several listeners can share a port: Mosaic `ServeAsyncWorkers`
+  (one process per core) and zero-downtime restarts rely on it. The
+  flip side: a second instance started on the same port binds without
+  error and the kernel splits the connections between the two. A
+  server that must be alone on its port can call
+  `Http1.SetReusePort(false)` before it listens (process-wide, for the
+  listeners opened afterwards; do not use it with `ServeAsyncWorkers`).
+- Objects compiled against an older header (a stale package cache)
+  keep their own flag, as before; clear the cache to rebuild them.
+
 ## Classes
 
 | Class | Purpose |

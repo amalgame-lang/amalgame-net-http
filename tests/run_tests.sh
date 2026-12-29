@@ -1366,6 +1366,18 @@ else
     exit 1
 fi
 
+
+# ── One stop flag per process (v0.36.0) ──────────────────────────
+# The header is compiled into the program and every package object;
+# SIGTERM / RequestShutdown must reach the servers of all of them.
+echo -e "\n── Shared stop flag across units (shared_stop_test.sh) ──"
+if bash tests/shared_stop_test.sh "$RUNTIME_DIR" "$ASYNC_RUNTIME_DIR" "$TLS_RUNTIME_DIR" 18096; then
+    echo -e "${GREEN}PASS${NC} (SIGTERM / RequestShutdown reach every unit, handlers chain, deferred stop, SetReusePort)"
+else
+    echo -e "${RED}FAIL${NC} (shared stop flag)"
+    exit 1
+fi
+
 # ── Https.H1Serve smoke (v0.10.0) ────────────────────────────────
 # Verifies the TLS-terminating HTTP/1.1 server end-to-end:
 #   1. Generate a self-signed cert in BUILD_DIR (openssl one-liner).

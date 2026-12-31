@@ -121,6 +121,275 @@ import Amalgame.String
         return 0;
     }
 
+    /* v0.37.0 (#36) — the client's I/O for Execute (Get, Post, Send).
+     *
+     * Every wait goes through amnh_wait :
+     *   - inside an amalgame-async fiber (Mosaic ServeAsync /
+     *     ServeAsyncWorkers, WsSessions.ServeAsync, Linux), the fiber
+     *     parks on the socket (Amalgame_Async_WaitFd*) and the other
+     *     fibers of the process keep running : connect, TLS handshake,
+     *     write and read included. Name resolution (getaddrinfo) still
+     *     blocks the thread.
+     *   - elsewhere the thread waits in poll() (select() on Windows).
+     * Two limits apply to every wait : the idle timeout (TimeoutMs,
+     * silence) and the deadline (DeadlineMs, total), whichever ends
+     * first ; io->why then says which one (2 idle, 3 deadline).
+     * POSIX sockets are non-blocking ; on Windows they stay blocking,
+     * waited with select() first and bounded by SO_RCVTIMEO /
+     * SO_SNDTIMEO (the idle timeout) as before. */
+    #include <openssl/err.h>
+    #include "Amalgame_Async.h"   /* WaitFd* (fibers) ; guarded, also pulled in by Amalgame_Net_Http.h */
+    #ifdef _WIN32
+      #include "Amalgame_Net.h"   /* TcpClient_Connect */
+    #endif
+    #ifndef _WIN32
+      #include <poll.h>
+      #include <fcntl.h>
+      #include <unistd.h>
+      #include <time.h>
+    #endif
+    #ifdef MSG_NOSIGNAL
+      #define AMNH_SEND_FLAGS MSG_NOSIGNAL
+    #else
+      #define AMNH_SEND_FLAGS 0
+    #endif
+
+    typedef struct {
+        int       fd;
+        SSL*      ssl;
+        long      idle_ms;    /* <= 0 : no idle timeout */
+        long long deadline;   /* absolute, amnh_now_ms() clock ; 0 : none */
+        int       why;        /* after a failure : 2 idle timeout, 3 deadline, 0 other */
+    } amnh_io;
+
+    static long long amnh_now_ms(void) {
+        #ifdef _WIN32
+        return (long long) GetTickCount64();
+        #else
+        struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+        return (long long) t.tv_sec * 1000LL + t.tv_nsec / 1000000LL;
+        #endif
+    }
+
+    static int amnh_in_fiber(void) {
+        #if AMASYNC_HAS_EPOLL
+        return Amalgame_Async_FiberCurrentId() != 0;
+        #else
+        return 0;
+        #endif
+    }
+
+    static void amnh_close_fd(int fd) {
+        if (fd < 0) return;
+        #ifdef _WIN32
+        closesocket((SOCKET) fd);
+        #else
+        close(fd);
+        #endif
+    }
+
+    /* 1 = the socket is ready, 0 = a limit ran out (io->why) or error. */
+    static int amnh_wait(amnh_io* io, int forWrite) {
+        long long now = amnh_now_ms();
+        long long idleEnd = io->idle_ms > 0 ? now + io->idle_ms : 0;
+        for (;;) {
+            long ms = -1;
+            int byDeadline = 0;
+            if (idleEnd) {
+                ms = (long) (idleEnd - now);
+                if (ms <= 0) { io->why = 2; return 0; }
+            }
+            if (io->deadline > 0) {
+                long long left = io->deadline - now;
+                if (left <= 0) { io->why = 3; return 0; }
+                if (ms < 0 || left <= ms) { ms = (long) left; byDeadline = 1; }
+            }
+            #if AMASYNC_HAS_EPOLL
+            if (amnh_in_fiber()) {
+                code_bool ok = forWrite ? Amalgame_Async_WaitFdWritable((i64) io->fd, (i64) ms)
+                                        : Amalgame_Async_WaitFdReadable((i64) io->fd, (i64) ms);
+                if (ok) return 1;
+                io->why = byDeadline ? 3 : 2;   /* timed out (or the fiber was cancelled) */
+                return 0;
+            }
+            #endif
+            int rc;
+            #ifdef _WIN32
+            fd_set set; FD_ZERO(&set); FD_SET((SOCKET) io->fd, &set);
+            struct timeval tv; struct timeval* tvp = NULL;
+            if (ms >= 0) { tv.tv_sec = ms / 1000; tv.tv_usec = (ms % 1000) * 1000; tvp = &tv; }
+            rc = select(0, forWrite ? NULL : &set, forWrite ? &set : NULL, NULL, tvp);
+            if (rc < 0 && WSAGetLastError() == WSAEINTR) { now = amnh_now_ms(); continue; }
+            #else
+            struct pollfd p; p.fd = io->fd; p.events = forWrite ? POLLOUT : POLLIN; p.revents = 0;
+            rc = poll(&p, 1, (int) ms);
+            /* A signal (the GC stops the world with signals) is not a
+             * timeout : wait again for what is left of both limits. */
+            if (rc < 0 && errno == EINTR) { now = amnh_now_ms(); continue; }
+            #endif
+            if (rc > 0) return 1;
+            io->why = (rc == 0) ? (byDeadline ? 3 : 2) : 0;
+            return 0;
+        }
+    }
+
+    /* A TCP connection to host:port ; returns the fd, or -1 (io->why). */
+    static int amnh_connect(amnh_io* io, const char* host, int port) {
+        io->why = 0;
+        #ifdef _WIN32
+        AmalgameTcpClient* c = TcpClient_Connect((code_string) host, (i64) port);
+        if (!c || !c->Connected || c->_fd < 0) return -1;
+        io->fd = (int) c->_fd;
+        amnh_set_timeout(io->fd, io->idle_ms);
+        return io->fd;
+        #else
+        struct addrinfo hints; memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        char ps[16]; snprintf(ps, sizeof(ps), "%d", port);
+        struct addrinfo* res = NULL;
+        if (!host || getaddrinfo(host, ps, &hints, &res) != 0 || !res) return -1;
+        int fd = -1;
+        /* Every resolved address in turn (an unreachable IPv6 first must
+         * not hide a working IPv4), each bounded by the limits. */
+        for (struct addrinfo* rp = res; rp != NULL; rp = rp->ai_next) {
+            int s = (int) socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (s < 0) continue;
+            int fl = fcntl(s, F_GETFL, 0);
+            if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) < 0) { close(s); continue; }
+            int rc = connect(s, rp->ai_addr, rp->ai_addrlen);
+            if (rc < 0 && (errno == EINPROGRESS || errno == EINTR)) {
+                io->fd = s;
+                if (amnh_wait(io, 1)) {
+                    int err = 0; socklen_t el = sizeof(err);
+                    if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) rc = 0;
+                }
+            }
+            if (rc == 0) { fd = s; break; }
+            close(s);
+            io->fd = -1;
+            if (io->why == 3) break;   /* the deadline is gone : no next address */
+        }
+        freeaddrinfo(res);
+        io->fd = fd;
+        if (fd >= 0) io->why = 0;
+        return fd;
+        #endif
+    }
+
+    /* Sends all of buf ; 1 = sent, 0 = failed (io->why). */
+    static int amnh_send_all(amnh_io* io, const char* buf, long n) {
+        long off = 0;
+        while (off < n) {
+            if (io->ssl) {
+                ERR_clear_error(); errno = 0;
+                int w = SSL_write(io->ssl, buf + off, (int) (n - off));
+                if (w > 0) { off += w; continue; }
+                int e = SSL_get_error(io->ssl, w);
+                if (e == SSL_ERROR_WANT_WRITE) { if (!amnh_wait(io, 1)) return 0; continue; }
+                if (e == SSL_ERROR_WANT_READ)  { if (!amnh_wait(io, 0)) return 0; continue; }
+                if (e == SSL_ERROR_SYSCALL) {
+                    int f = amnh_read_failed();
+                    if (f == 1) continue;
+                    if (f == 2) { io->why = 2; return 0; }   /* Windows : SO_SNDTIMEO */
+                }
+                io->why = 0;
+                return 0;
+            }
+            errno = 0;
+            long w = (long) send(io->fd, buf + off, (size_t) (n - off), AMNH_SEND_FLAGS);
+            if (w > 0) { off += w; continue; }
+            int f = amnh_read_failed();
+            if (f == 1) continue;
+            #ifndef _WIN32
+            if (f == 2) { if (!amnh_wait(io, 1)) return 0; continue; }
+            #else
+            if (f == 2) { io->why = 2; return 0; }
+            #endif
+            io->why = 0;
+            return 0;
+        }
+        return 1;
+    }
+
+    /* Reads up to n bytes : > 0 read, 0 = end of the response (the peer
+     * closed, or an error that ends it as before), -1 = a limit ran out
+     * (io->why : 2 idle timeout, 3 deadline) or the wait failed. */
+    static long amnh_recv(amnh_io* io, char* buf, long n) {
+        for (;;) {
+            #ifdef _WIN32
+            /* Blocking socket : wait first, so the deadline holds. */
+            if (!(io->ssl && SSL_pending(io->ssl) > 0) && !amnh_wait(io, 0)) return -1;
+            #endif
+            if (io->ssl) {
+                ERR_clear_error(); errno = 0;
+                int r = SSL_read(io->ssl, buf, (int) n);
+                if (r > 0) return r;
+                int e = SSL_get_error(io->ssl, r);
+                if (e == SSL_ERROR_ZERO_RETURN) return 0;
+                if (e == SSL_ERROR_WANT_READ)  { if (!amnh_wait(io, 0)) return -1; continue; }
+                if (e == SSL_ERROR_WANT_WRITE) { if (!amnh_wait(io, 1)) return -1; continue; }
+                if (e == SSL_ERROR_SYSCALL) {
+                    int f = amnh_read_failed();
+                    if (f == 1) continue;
+                    if (f == 2) { io->why = 2; return -1; }
+                }
+                return 0;
+            }
+            errno = 0;
+            long r = (long) recv(io->fd, buf, (size_t) n, 0);
+            if (r >= 0) return r;
+            int f = amnh_read_failed();
+            if (f == 1) continue;
+            #ifndef _WIN32
+            if (f == 2) { if (!amnh_wait(io, 0)) return -1; continue; }
+            #else
+            if (f == 2) { io->why = 2; return -1; }
+            #endif
+            return 0;
+        }
+    }
+
+    /* The client TLS handshake ; 1 = done, 0 = failed (io->why). */
+    static int amnh_tls_connect(amnh_io* io) {
+        for (;;) {
+            ERR_clear_error(); errno = 0;
+            int r = SSL_connect(io->ssl);
+            if (r == 1) return 1;
+            int e = SSL_get_error(io->ssl, r);
+            if (e == SSL_ERROR_WANT_READ)  { if (!amnh_wait(io, 0)) return 0; continue; }
+            if (e == SSL_ERROR_WANT_WRITE) { if (!amnh_wait(io, 1)) return 0; continue; }
+            if (e == SSL_ERROR_SYSCALL) {
+                int f = amnh_read_failed();
+                if (f == 1) continue;
+                if (f == 2) { io->why = 2; return 0; }
+            }
+            io->why = 0;
+            return 0;
+        }
+    }
+
+    /* amnh_tunnel over amnh_io : CONNECT host:port through the proxy.
+     * Returns the proxy's status (200 = open), -1 on I/O failure. */
+    static int amnh_tunnel_io(amnh_io* io, const char* host, int port, const char* auth) {
+        if (!host) return -1;
+        char req[1024];
+        int n;
+        if (auth && auth[0]) n = snprintf(req, sizeof(req), "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\nProxy-Authorization: Basic %s\r\n\r\n", host, port, host, port, auth);
+        else n = snprintf(req, sizeof(req), "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", host, port, host, port);
+        if (n <= 0 || n >= (int) sizeof(req)) return -1;
+        if (!amnh_send_all(io, req, n)) return -1;
+        char buf[8192]; int got = 0;
+        while (got < (int) sizeof(buf) - 1) {
+            long r = amnh_recv(io, buf + got, 1);   /* byte by byte : not a byte of the tunnel */
+            if (r <= 0) return -1;
+            got += 1; buf[got] = 0;
+            if (got >= 4 && memcmp(buf + got - 4, "\r\n\r\n", 4) == 0) break;
+        }
+        char* sp = strchr(buf, ' ');
+        return sp ? atoi(sp + 1) : -1;
+    }
+
     /* v0.27.0 — binary-safe download-to-file plumbing. Reading a binary
      * response into an AM string truncates at the first NUL; instead we
      * stream the response body straight to a FILE* on disk. */
@@ -247,6 +516,11 @@ public class HttpRequestBuilder {
     // v0.30.0 : "http://[user:password@]host:port" ; "" = the environment
     // (HTTPS_PROXY / HTTP_PROXY / NO_PROXY) ; "none" = direct, whatever it says.
     public ProxyUrl: string
+    // v0.37.0 (#36) : milliseconds for the whole request — connect, TLS
+    // handshake, write and read together — whatever the server does ; 0 =
+    // none (the default). Past it : Status 0, "deadline". TimeoutMs still
+    // bounds each silence.
+    public DeadlineMs: int
 
     public HttpRequestBuilder() {
         this.Method  = "GET"
@@ -255,6 +529,7 @@ public class HttpRequestBuilder {
         this.Body    = ""
         this.TimeoutMs = 30000
         this.ProxyUrl = ""
+        this.DeadlineMs = 0
     }
 
     public HttpRequestBuilder Proxy(string url) {
@@ -264,6 +539,11 @@ public class HttpRequestBuilder {
 
     public HttpRequestBuilder Timeout(int ms) {
         this.TimeoutMs = ms
+        return this
+    }
+
+    public HttpRequestBuilder Deadline(int ms) {
+        this.DeadlineMs = ms
         return this
     }
 
@@ -629,238 +909,112 @@ public class HttpClient {
         // to the proxy ; for https:// a CONNECT tunnel to the server first,
         // then TLS end to end inside it (the proxy sees only ciphertext, and
         // the server's certificate and name are checked exactly as direct).
+        //
+        // v0.37.0 (#36) : every wait goes through amnh_io — inside a fiber
+        // it parks the fiber instead of the worker, and DeadlineMs bounds
+        // the whole exchange (connect, tunnel, handshake, write, read).
         var connHost: string = u.Host
         var connPort: int = port
         if (px != null) { connHost = px.Host ; connPort = px.Port }
-        let conn = TcpClient_Connect(connHost, connPort)
-        if (!TcpClient_IsConnected(conn)) {
-            if (px != null) { return HttpResponse.New().Status(0).Text("proxy connect failed (" + connHost + ":" + String_FromInt(connPort) + ")") }
-            return HttpResponse.New().Status(0).Text("connect failed")
-        }
-        if (px != null && isTls) {
-            let thost: string = u.Host
-            let tauth: string = px.Auth
-            let ttmo: int = b.TimeoutMs
-            var tst: int = 0
-            @c {
-                int fd = conn ? conn->_fd : -1;
-                amnh_set_timeout(fd, (long) ttmo);
-                tst = amnh_tunnel(fd, (const char*) thost, (int) port, (const char*) tauth);
-            }
-            if (tst != 200) {
-                TcpClient_Close(conn)
-                return HttpResponse.New().Status(0).Text("proxy refused the tunnel (" + String_FromInt(tst) + ")")
-            }
-        }
-
-        if (isTls) {
-            // v0.11.0: HTTPS path. Everything below is inlined C
-            // against the amalgame-tls runtime header — the Tls*
-            // classes aren't reachable at AM resolution time when
-            // downstream tests only --external net-http's own
-            // sources, so we sidestep AM-level dispatch entirely.
-            // SNI is set per-connection (Github/Google would
-            // otherwise return the wrong cert). ALPN advertises
-            // "http/1.1" for parity with the plaintext path.
-            let host: string = u.Host
-            let req:  string = s
-            let timeoutMs: int = b.TimeoutMs
-            var status: int = 0
-            var rawResp: string = ""
-            @c {
-                int fd = conn ? conn->_fd : -1;
-                if (fd < 0) {
-                    status = -1;
-                } else {
-                    amnh_set_timeout(fd, (long) timeoutMs);
-                    AmalgameTlsConfig* cfg =
-                        Amalgame_Tls_TlsConfig_Default();
+        let viaProxy: bool = px != null
+        var tauth: string = ""
+        if (px != null) { tauth = px.Auth }
+        let host: string = u.Host
+        let req:  string = s
+        let idleMs: int = b.TimeoutMs
+        let deadlineMs: int = b.DeadlineMs
+        var status: int = 0
+        var tst: int = 0
+        var rawResp: string = null
+        @c {
+            amnh_io io;
+            memset(&io, 0, sizeof(io));
+            io.fd = -1;
+            io.idle_ms = (long) idleMs;
+            io.deadline = deadlineMs > 0 ? amnh_now_ms() + (long long) deadlineMs : 0;
+            int fd = amnh_connect(&io, (const char*) connHost, (int) connPort);
+            AmalgameTlsStream* stream = NULL;
+            if (fd < 0) {
+                status = (io.why == 3) ? -9 : -1;
+            } else {
+                amnh_set_timeout(fd, (long) idleMs);   /* backstop on blocking (Windows) sockets */
+                if (viaProxy && isTls) {
+                    tst = amnh_tunnel_io(&io, (const char*) host, (int) port, (const char*) tauth);
+                    if (tst != 200) status = (io.why == 3) ? -9 : -10;
+                }
+                if (status == 0 && isTls) {
+                    /* v0.11.0 : HTTPS. SNI per connection, ALPN http/1.1,
+                     * the server's name pinned before the handshake (v0.29.9). */
+                    AmalgameTlsConfig* cfg = Amalgame_Tls_TlsConfig_Default();
                     cfg = Amalgame_Tls_TlsConfig_WithAlpn(cfg, "http/1.1");
                     AmalgameTlsContext* ctx = _amtls_new_ctx(cfg, false);
                     if (!ctx || !ctx->_ctx) {
                         status = -2;
                     } else {
-                        AmalgameTlsStream* stream =
-                            Amalgame_Tls_TlsStream_Wrap((i64) fd, ctx, false);
+                        stream = Amalgame_Tls_TlsStream_Wrap((i64) fd, ctx, false);
                         if (stream && stream->_ssl && host) {
                             SSL_set_tlsext_host_name((SSL*) stream->_ssl, host);
                         }
-                        if (!stream || !stream->_ssl || !amnh_pin_host((SSL*) stream->_ssl, host)
-                            || !amnh_handshake(stream)) {
+                        if (!stream || !stream->_ssl || !amnh_pin_host((SSL*) stream->_ssl, host)) {
                             status = -3;
-                            if (stream) Amalgame_Tls_TlsStream_Close(stream);
                         } else {
-                            /* Send request bytes via TLS (again, same
-                             * bytes, when a signal interrupted it). */
-                            size_t reqLen = req ? strlen(req) : 0;
-                            i64 wn = -1;
-                            for (int tries = 0; tries < 20; tries++) {
-                                errno = 0;
-                                wn = Amalgame_Tls_TlsStream_WriteBytes(
-                                    stream, req ? req : "", (i64) reqLen);
-                                if (wn >= 0 || amnh_read_failed() != 1) break;
-                            }
-                            if (wn < 0) {
-                                status = -4;
-                                Amalgame_Tls_TlsStream_Close(stream);
-                            } else {
-                                /* Read up to 1 MiB into a growable
-                                 * buffer; loop until clean close
-                                 * (rn <= 0) or the 1 MiB safety ceiling.
-                                 *
-                                 * BUGFIX (v0.29.3): the old exit condition
-                                 * was `total >= cap`, which conflated "the
-                                 * CURRENT (still-growable) buffer happens to
-                                 * be exactly full" with "the response is
-                                 * complete". Whenever a read landed such
-                                 * that total exactly filled cap without a
-                                 * resize being triggered on that same
-                                 * iteration, the loop stopped even though
-                                 * the peer still had more bytes queued —
-                                 * silently truncating any response whose
-                                 * size happened to land on that boundary
-                                 * (~64 KiB, then ~128 KiB, etc). Verified in
-                                 * the wild: a 105 263-byte JSON response
-                                 * truncated to 65 115 bytes, breaking the
-                                 * caller's JSON parse with no error at the
-                                 * HTTP layer (status still 200). The resize
-                                 * block already grows `cap` up to the real
-                                 * 1 MiB ceiling as needed, so the only
-                                 * legitimate reason to stop reading (short
-                                 * of a clean close) is hitting that ceiling. */
-                                size_t cap = 65536;
-                                size_t total = 0;
-                                char* buf = (char*) GC_MALLOC(cap);
-                                char chunk[4096];
-                                size_t maxBody = 1048576;
-                                int timedOut = 0;
-                                for (;;) {
-                                    errno = 0;
-                                    i64 rn = Amalgame_Tls_TlsStream_ReadBytes(
-                                        stream, chunk, (i64) sizeof(chunk));
-                                    if (rn < 0) {
-                                        /* v0.29.9 : a signal is not the end
-                                         * (read again), and a timeout is an
-                                         * error, never a short response. */
-                                        int why = amnh_read_failed();
-                                        if (why == 1) continue;
-                                        if (why == 2) timedOut = 1;
-                                        break;
-                                    }
-                                    if (rn == 0) break;
-                                    if (total + rn > cap) {
-                                        size_t newCap = cap * 2;
-                                        while (newCap < total + (size_t) rn) newCap *= 2;
-                                        if (newCap > maxBody) newCap = maxBody;
-                                        char* nbuf = (char*) GC_MALLOC(newCap);
-                                        memcpy(nbuf, buf, total);
-                                        buf = nbuf;
-                                        cap = newCap;
-                                    }
-                                    size_t can = (size_t) rn;
-                                    if (total + can > cap) can = cap - total;
-                                    memcpy(buf + total, chunk, can);
-                                    total += can;
-                                    if (total >= maxBody) break;
-                                }
-                                Amalgame_Tls_TlsStream_Close(stream);
-                                char* nul = (char*) GC_MALLOC(total + 1);
-                                if (total > 0) memcpy(nul, buf, total);
-                                nul[total] = 0;
-                                rawResp = nul;
-                                status = timedOut ? -8 : 0;
-                            }
+                            io.ssl = (SSL*) stream->_ssl;
+                            if (amnh_tls_connect(&io)) stream->Connected = true;
+                            else status = (io.why == 3) ? -9 : -3;
                         }
                     }
                 }
-            }
-            TcpClient_Close(conn)
-            if (status == -8) {
-                return HttpResponse.New().Status(0).Text("timeout")
-            }
-            if (status == -3) {
-                return HttpResponse.New().Status(0).Text("tls error -3 (handshake failed or certificate not valid for " + host + ")")
-            }
-            if (status != 0) {
-                return HttpResponse.New().Status(0).Text("tls error " + String_FromInt(status))
-            }
-            let resp: HttpResponse = HttpParser.ParseResponse(rawResp)
-            if (resp == null) {
-                return HttpResponse.New().Status(0).Text("invalid response")
-            }
-            return resp
-        }
-
-        // Plain TCP path (http://).
-        //
-        // BUGFIX (v0.29.5) — READ UNTIL THE RESPONSE IS ACTUALLY OVER.
-        //
-        // This used to be a single TcpClient_Receive(). That primitive
-        // is one recv(), and one recv() returns whatever has arrived at
-        // that instant — never a guarantee of a whole HTTP message. On
-        // loopback against a healthy server it failed roughly a third of
-        // the time, in two flavours that look nothing alike:
-        //
-        //   - a fragment of the status line  → ParseResponse fails,
-        //     the caller sees "HTTP 0" and blames the network;
-        //   - headers without the body       → a perfectly valid
-        //     "200 OK" with an empty body, which is far worse: the
-        //     caller believes it.
-        //
-        // The second one is why this mattered: a downstream agent read
-        // "200" and an empty desired-state, and kept routing on stale
-        // data with nothing anywhere saying so.
-        //
-        // The request carries `Connection: close`, so end-of-stream IS
-        // end-of-message; we read until the server closes. The HTTPS
-        // path already did this — only the plaintext path was naive.
-        TcpClient_Send(conn, s)
-        var raw: string = null
-        let plainTimeoutMs: int = b.TimeoutMs
-        var plainTimedOut: bool = false
-        @c {
-            /* A read timeout, which the single-recv version also lacked.
-             * Without one, a server that accepts a connection and then
-             * says nothing hangs the caller for ever. Thirty seconds of
-             * SILENCE — not thirty seconds total — so a large slow body
-             * still comes through. */
-            amnh_set_timeout(conn->_fd, (long) plainTimeoutMs);   /* v0.29.9 : TimeoutMs, Windows too */
-            size_t _cap = 8192, _total = 0;
-            char* _buf = (char*) GC_MALLOC(_cap);
-            const size_t _MAXB = 1048576;   /* 1 MB cap, as before */
-            if (_buf) {
-                for (;;) {
-                    if (_total + 1 >= _cap) {
-                        size_t _n = _cap * 2;
-                        if (_n > _MAXB + 1) _n = _MAXB + 1;
-                        if (_n <= _cap) break;          /* ceiling reached */
-                        char* _nb = (char*) GC_MALLOC(_n);
-                        if (!_nb) break;
-                        memcpy(_nb, _buf, _total);
-                        _buf = _nb; _cap = _n;
-                    }
-                    ssize_t _r = recv(conn->_fd, _buf + _total, _cap - _total - 1, 0);
-                    if (_r < 0) {
-                        int _why = amnh_read_failed();
-                        if (_why == 1) continue;
-                        if (_why == 2) plainTimedOut = true;   /* v0.29.9 : an error, not a short body */
-                        break;
-                    }
-                    if (_r == 0) break;                 /* server closed: done */
-                    _total += (size_t) _r;
-                    if (_total >= _MAXB) break;
+                if (status == 0 && !amnh_send_all(&io, req ? req : "", req ? (long) strlen(req) : 0)) {
+                    status = (io.why == 3) ? -9 : ((io.why == 2) ? -8 : -4);
                 }
-                if (_total > 0) { _buf[_total] = 0; raw = _buf; }
+                if (status == 0) {
+                    /* `Connection: close` : the response ends when the
+                     * server closes (v0.29.5), up to 1 MiB. A limit that
+                     * runs out is an error, never a short body (v0.29.9). */
+                    size_t cap = 8192, total = 0;
+                    const size_t maxBody = 1048576;
+                    char* buf = (char*) GC_MALLOC(cap);
+                    for (;;) {
+                        if (total + 1 >= cap) {
+                            size_t ncap = cap * 2;
+                            if (ncap > maxBody + 1) ncap = maxBody + 1;
+                            if (ncap <= cap) break;            /* ceiling reached */
+                            char* nb = (char*) GC_MALLOC(ncap);
+                            memcpy(nb, buf, total);
+                            buf = nb; cap = ncap;
+                        }
+                        long rn = amnh_recv(&io, buf + total, (long) (cap - total - 1));
+                        if (rn < 0) { status = (io.why == 3) ? -9 : ((io.why == 2) ? -8 : -5); break; }
+                        if (rn == 0) break;
+                        total += (size_t) rn;
+                        if (total >= maxBody) break;
+                    }
+                    buf[total] = 0;
+                    if (total > 0 || isTls) rawResp = buf;
+                }
+                if (stream) Amalgame_Tls_TlsStream_Close(stream);
+                amnh_close_fd(fd);
             }
         }
-        TcpClient_Close(conn)
-        if (plainTimedOut) {
-            return HttpResponse.New().Status(0).Text("timeout")
+        if (status == -9) { return HttpResponse.New().Status(0).Text("deadline") }
+        if (status == -8) { return HttpResponse.New().Status(0).Text("timeout") }
+        if (status == -1) {
+            if (viaProxy) { return HttpResponse.New().Status(0).Text("proxy connect failed (" + connHost + ":" + String_FromInt(connPort) + ")") }
+            return HttpResponse.New().Status(0).Text("connect failed")
         }
-        if (raw == null) {
+        if (status == -10) { return HttpResponse.New().Status(0).Text("proxy refused the tunnel (" + String_FromInt(tst) + ")") }
+        if (status == -3) {
+            return HttpResponse.New().Status(0).Text("tls error -3 (handshake failed or certificate not valid for " + host + ")")
+        }
+        if (status == -5) { return HttpResponse.New().Status(0).Text("read failed") }
+        if (status == -4 && !isTls) { return HttpResponse.New().Status(0).Text("write failed") }
+        if (status != 0) {
+            return HttpResponse.New().Status(0).Text("tls error " + String_FromInt(status))
+        }
+        if (rawResp == null) {
             return HttpResponse.New().Status(0).Text("read failed")
         }
-        let resp: HttpResponse = HttpParser.ParseResponse(raw)
+        let resp: HttpResponse = HttpParser.ParseResponse(rawResp)
         if (resp == null) {
             return HttpResponse.New().Status(0).Text("invalid response")
         }

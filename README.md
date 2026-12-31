@@ -92,8 +92,26 @@ let custom = HttpClient.Request("PATCH", "http://api.example.com/users/42")
     .Header("Authorization", "Bearer ...")
     .BodyJson("{\"name\":\"Bob\"}")
     .Timeout(120000)          // ms of silence before giving up (default 30000)
+    .Deadline(300000)         // ms for the whole request, whatever the server does (v0.37.0)
     .Send()
 ```
+
+**Timeout and deadline** (v0.37.0): `Timeout(ms)` bounds each silence (no
+byte from the server for that long), so a large slow download still comes
+through, but a server sending one byte now and then never triggers it.
+`Deadline(ms)` bounds the whole request: connect, TLS handshake, write and
+read together; past it the request stops with `StatusCode` 0 and
+`BodyText` `deadline`. The default is no deadline, as before. Both apply;
+the first to run out wins.
+
+**On fibers** (v0.37.0): called from an amalgame-async fiber (Mosaic
+`ServeAsync` / `ServeAsyncWorkers`, `WsSessions.ServeAsync`, Linux), a
+request parks its fiber on the socket while it connects, handshakes,
+writes and reads, so the other requests of the process keep being served.
+Until v0.36 it blocked the whole worker for the length of the call (a
+handler calling a slow API froze every other connection of that process).
+Only name resolution (`getaddrinfo`) still blocks the thread. Elsewhere
+(threads, the main thread, macOS, Windows) the thread waits, as before.
 
 Over `https://` the server is checked twice (v0.29.9): its certificate
 must chain to a CA of the system store **and** be issued for the host in

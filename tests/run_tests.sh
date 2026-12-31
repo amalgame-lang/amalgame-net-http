@@ -650,6 +650,18 @@ else
     echo -e "${RED}FAIL${NC} (WebSocket sessions from Amalgame)"
     exit 1
 fi
+# v0.38.0: WsSessions.UpgradeH1, a WebSocket endpoint on the HTTP/1.1 port.
+cp tests/ws_upgrade_h1_server.am "$AMPROJ/ws_upgrade_h1_server.am"
+(cd "$AMPROJ" && AMALGAME_PACKAGES_DIR="$BUILD_DIR/amcache" "$AMC" build ws_upgrade_h1_server.am -o ws_upgrade_h1_server > build_h1.log 2>&1) || true
+if [ -x "$AMPROJ/ws_upgrade_h1_server" ] && \
+   bash tests/ws_upgrade_h1_test.sh "$AMPROJ/ws_upgrade_h1_server" 18380 async && \
+   bash tests/ws_upgrade_h1_test.sh "$AMPROJ/ws_upgrade_h1_server" 18381 threads; then
+    echo -e "${GREEN}PASS${NC} (WsSessions.UpgradeH1: WebSocket on the HTTP port, fibers + threads)"
+else
+    grep -v "warning" "$AMPROJ/build_h1.log" | tail -20
+    echo -e "${RED}FAIL${NC} (WsSessions.UpgradeH1)"
+    exit 1
+fi
 fi
 
 # ── End-to-end (server + client as separate processes) ────────────

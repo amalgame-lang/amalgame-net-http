@@ -218,6 +218,40 @@ WsSessions.ServeAsync(opts, handler)
   `WithBacklog` (1024 default), `WithAcceptor`, `WithQuiet`.
 - Not on Windows yet (the functions exist and return an error).
 
+**On the HTTP port** (v0.38.0): `WsSessions.UpgradeH1(conn, opts, extraHeaders, handler)`
+turns a request the HTTP/1.1 server has already read into a session, so a
+WebSocket endpoint lives on the same port, in the same worker, next to the
+HTTP routes (no second server, no second port):
+
+```amalgame
+let opts = WsOptions.New(0)                 // the port is not used here
+WsOptions.WithProtocols(opts, "chat.v2,chat.v1")
+let handler = conn => {
+    let req: HttpRequest = HttpRequest.FromH1Conn(conn)
+    if (req.Path == "/ws") {
+        WsSessions.UpgradeH1(conn, opts, "", wsHandler)   // 1 upgraded, 0 refused
+        return 0
+    }
+    HttpResponse.New().Text("hello").WriteToH1Conn(conn)
+    return 0
+}
+Http1.ServeAsync(8080, handler)
+```
+
+- The options that apply: subprotocols, origins, acceptor, write timeout,
+  message cap, connection cap. The connection is already open, TLS
+  included, so the port, TLS and backlog options are not used.
+- `extraHeaders` adds header lines to the 101 or to a refusal, each ending
+  with CRLF (`"Set-Cookie: sid=...\r\n"`).
+- After the call the connection belongs to the session: write nothing
+  more on it. The HTTP server closes it when the handler returns.
+- On `Http1.ServeAsync*` the session parks the connection's fiber. On
+  `ServeMt`, `ServePool` and the HTTPS servers it uses the connection's
+  thread.
+- Bytes the client sent right after its request are kept.
+- It returns -1 (nothing sent) where sessions are not available
+  (Windows, no OpenSSL).
+
 ### Stopping: SIGTERM / SIGINT (v0.36.0)
 
 Every `Serve*` installs a SIGTERM / SIGINT handler; the first signal

@@ -1,0 +1,62 @@
+// WsSessions.UpgradeH1 (v0.38.0): WebSocket on a connection the HTTP/1.1
+// server already read, same port as the HTTP routes. Driven by
+// tests/ws_upgrade_h1_test.sh (a Python client).
+//
+//   ws_upgrade_h1_server <port> [async|threads]
+//
+// /ws upgrades (header X-Token: ok required by the acceptor, subprotocol
+// chosen from "chat.v2,chat.v1", Set-Cookie added to the 101); every
+// other path answers "hello <path>". The session answers
+// "echo:<msg>|<subprotocol>|<open sessions>" and stops the server on "stop".
+namespace App
+
+import Amalgame.Net.Http
+import Amalgame.Async
+
+public class Program {
+    public static void Main(string[] args) {
+        var port: int = 18380
+        var mode: string = "async"
+        if (Args_Count() > 1) { port = String_ToInt(Args_Get(1)) }
+        if (Args_Count() > 2) { mode = Args_Get(2) }
+
+        let acceptor = (h: AmalgameWsHandshake) => {
+            if (WsHandshake.Header(h, "X-Token") != "ok") { return 401 }
+            WsHandshake.AddResponseHeader(h, "X-Seen", WsHandshake.Path(h) + "?" + WsHandshake.Query(h))
+            return 0
+        }
+        let wsHandler = (s: AmalgameWsSession) => {
+            while (!WsSession.IsClosed(s)) {
+                let msg: string = WsSession.ReceiveText(s, 2000)
+                if (WsSession.TimedOut(s)) { continue }
+                if (WsSession.LastStatus(s) != 0) { break }
+                if (msg == "stop") {
+                    WsSession.Close(s, 1000, "bye")
+                    Http1.RequestShutdown()
+                    break
+                }
+                WsSession.SendText(s, "echo:" + msg + "|" + WsSession.Subprotocol(s) + "|" + String_FromInt(WsSessions.ActiveCount()))
+            }
+            return 0
+        }
+        let opts = WsOptions.New(0)
+        WsOptions.WithProtocols(opts, "chat.v2,chat.v1")
+        WsOptions.WithAcceptor(opts, acceptor)
+
+        let handler = conn => {
+            let req: HttpRequest = HttpRequest.FromH1Conn(conn)
+            if (req.Path == "/ws") {
+                WsSessions.UpgradeH1(conn, opts, "Set-Cookie: sid=abc\r\n", wsHandler)
+                return 0
+            }
+            HttpResponse.New().Text("hello " + req.Path).WriteToH1Conn(conn)
+            return 0
+        }
+        if (mode == "threads") {
+            Http1.ServeMt(port, handler)
+        } else {
+            Http1.ServeAsync(port, handler)
+        }
+        Console.WriteLine("server stopped")
+    }
+}

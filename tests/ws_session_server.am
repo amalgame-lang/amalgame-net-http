@@ -1,0 +1,60 @@
+// WsSessions from Amalgame (v0.35.0): acceptor + handler closures,
+// fiber server. Driven by tests/ws_session_am_test.sh (a Python client).
+//
+//   ws_session_server <port>
+//
+// /ocpp/<id> with Basic auth <id>:s3cret only; the subprotocol is the
+// first of "ocpp2.1,ocpp2.0.1,ocpp1.6" the client offers (required).
+// The handler answers "<id>|<subprotocol>|<message>" to each message,
+// "timeout" after a 300 ms silence, and stops the server on "stop".
+namespace App
+
+import Amalgame.Net.Http
+import Amalgame.Async
+
+public class Program {
+    public static void Main(string[] args) {
+        var port: int = 18340
+        if (Args_Count() > 1) { port = String_ToInt(Args_Get(1)) }
+
+        let acceptor = (h: AmalgameWsHandshake) => {
+            let id: string = WsHandshake.LastPathSegment(h)
+            if (!String_StartsWith(WsHandshake.Path(h), "/ocpp/")) { return 404 }
+            if (WsHandshake.BasicUser(h) != id || WsHandshake.BasicPassword(h) != "s3cret") {
+                return 401
+            }
+            return 0
+        }
+
+        let handler = (s: AmalgameWsSession) => {
+            let id: string = String_Substring(WsSession.Path(s), 6, String_Length(WsSession.Path(s)) - 6)
+            while (!WsSession.IsClosed(s)) {
+                let msg: string = WsSession.ReceiveText(s, 300)
+                if (WsSession.TimedOut(s)) {
+                    WsSession.SendText(s, "timeout")
+                    continue
+                }
+                if (WsSession.LastStatus(s) != 0) { break }
+                if (msg == "find") {
+                    let same = WsSessions.Find(WsSession.Id(s))
+                    WsSession.SendText(same, "found " + String_FromInt(WsSessions.ActiveCount()))
+                    continue
+                }
+                if (msg == "stop") {
+                    WsSession.Close(s, 1000, "bye")
+                    Http1.RequestShutdown()
+                    break
+                }
+                WsSession.SendText(s, id + "|" + WsSession.Subprotocol(s) + "|" + msg)
+            }
+            return 0
+        }
+
+        let opts = WsOptions.New(port)
+        WsOptions.WithProtocols(opts, "ocpp2.1,ocpp2.0.1,ocpp1.6")
+        WsOptions.WithRequireProtocol(opts, true)
+        WsOptions.WithAcceptor(opts, acceptor)
+        let rc: int = WsSessions.ServeAsync(opts, handler)
+        Console.WriteLine("server stopped rc=" + String_FromInt(rc))
+    }
+}

@@ -575,6 +575,95 @@ else
     exit 1
 fi
 
+# ── v0.35.0: WebSocket sessions (WsOptions / WsHandshake / WsSession) ──
+echo -e "\n── WebSocket sessions (ws_session_test.c) ──"
+WSS_DIR="$BUILD_DIR/wss"
+mkdir -p "$WSS_DIR"
+(
+    cd "$WSS_DIR"
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 2 -subj "/CN=Test CA" 2>/dev/null
+    openssl req -newkey rsa:2048 -nodes -keyout srv.key -out srv.csr -subj "/CN=localhost" 2>/dev/null
+    openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 2>/dev/null
+    openssl req -newkey rsa:2048 -nodes -keyout cli.key -out cli.csr -subj "/CN=CP-TLS" 2>/dev/null
+    openssl x509 -req -in cli.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out cli.pem -days 2 2>/dev/null
+)
+cc_quiet 8 gcc -O2 -Iruntime -I"$RUNTIME_DIR" -I"$ASYNC_RUNTIME_DIR" -I"$TLS_RUNTIME_DIR" \
+    tests/ws_session_test.c -lgc -lssl -lcrypto -lpthread -o "$BUILD_DIR/ws_session_test"
+if [ ! -x "$BUILD_DIR/ws_session_test" ]; then
+    echo -e "${RED}FAIL${NC} (ws session test build)"
+    exit 1
+fi
+WS_OUT=$(timeout 120 "$BUILD_DIR/ws_session_test" 18360 "$WSS_DIR/srv.pem" "$WSS_DIR/srv.key" \
+         "$WSS_DIR/ca.pem" "$WSS_DIR/cli.pem" "$WSS_DIR/cli.key")
+echo "$WS_OUT"
+if echo "$WS_OUT" | grep -q "^PASS$"; then
+    echo -e "${GREEN}PASS${NC} (acceptor, path, Basic auth, subprotocol choice, receive timeout, fibers + threads, wss + client certificates, Http1.SpawnAsync)"
+else
+    echo -e "${RED}FAIL${NC} (WebSocket sessions)"
+    exit 1
+fi
+
+echo -e "\n── WebSocket sessions from Amalgame (ws_session_server.am) ──"
+# Needs amc >= 0.9.0 (package resolution through AMALGAME_PACKAGES_DIR +
+# amalgame.lock as used below); CI runs it in the amc v0.9.5 job.
+AMC_VER="$("$AMC" --version 2>/dev/null | head -1 | awk '{print $2}')"
+if [ "$(printf '%s\n0.9.0\n' "$AMC_VER" | sort -V | head -1)" != "0.9.0" ]; then
+    echo "not run with amc $AMC_VER (needs amc >= 0.9.0; covered by the CI job on amc v0.9.5)"
+else
+# The WsOptions / WsSession classes come from the manifest's
+# [stdlib.functions], which `--external` does not read: build this one
+# the way a user does (`amc build` + amalgame.lock), against a package
+# cache that points at this checkout and its dependencies (async, tls,
+# and crypto, which tls needs).
+CRYPTO_DIR=""
+if [ -d "$PKG_DIR/../amalgame-crypto" ]; then
+    CRYPTO_DIR="$PKG_DIR/../amalgame-crypto"
+elif compgen -G "$HOME/.amalgame/packages/github.com/amalgame-lang/amalgame-crypto/*/amalgame.toml" > /dev/null 2>&1; then
+    CRYPTO_DIR="$(ls -d $HOME/.amalgame/packages/github.com/amalgame-lang/amalgame-crypto/*/ | sort -V | tail -1)"
+fi
+if [ -z "$CRYPTO_DIR" ]; then
+    echo -e "${RED}FAIL${NC} (amalgame-crypto not found: sibling ../amalgame-crypto or the package cache)"
+    exit 1
+fi
+AMPROJ="$BUILD_DIR/amproj"
+AMCACHE="$BUILD_DIR/amcache/github.com/amalgame-lang"
+mkdir -p "$AMPROJ" "$AMCACHE"
+pkg_version() { sed -n 's/^version *= *"\(.*\)"/\1/p' "$1/amalgame.toml" | head -1; }
+{ echo '[package]'; echo 'name = "ws-session-test"'; echo 'version = "0.0.1"'; echo; echo '[dependencies]'; } > "$AMPROJ/amalgame.toml"
+: > "$AMPROJ/amalgame.lock"
+for pair in "amalgame-net-http:$PKG_DIR" "amalgame-async:$ASYNC_RUNTIME_DIR/.." \
+            "amalgame-tls:$TLS_RUNTIME_DIR/.." "amalgame-crypto:$CRYPTO_DIR"; do
+    name="${pair%%:*}"; dir="$(cd "${pair#*:}" && pwd)"; tag="v$(pkg_version "$dir")"
+    mkdir -p "$AMCACHE/$name"
+    ln -sfn "$dir" "$AMCACHE/$name/${tag}_deadbeef"
+    printf '[[package]]\nname = "%s"\ngit  = "github.com/amalgame-lang/%s"\ntag  = "%s"\nrev  = "deadbeefcafebabe0000000000000000000000ab"\n\n' \
+        "$name" "$name" "$tag" >> "$AMPROJ/amalgame.lock"
+    printf '%s = { git = "github.com/amalgame-lang/%s", tag = "%s" }\n' "$name" "$name" "$tag" >> "$AMPROJ/amalgame.toml"
+done
+cp tests/ws_session_server.am "$AMPROJ/ws_session_server.am"
+(cd "$AMPROJ" && AMALGAME_PACKAGES_DIR="$BUILD_DIR/amcache" "$AMC" build ws_session_server.am -o ws_session_server > build.log 2>&1) || true
+if [ -x "$AMPROJ/ws_session_server" ] && \
+   bash tests/ws_session_am_test.sh "$AMPROJ/ws_session_server" 18370; then
+    echo -e "${GREEN}PASS${NC} (WsSessions.ServeAsync with Amalgame acceptor + handler closures)"
+else
+    grep -v "warning" "$AMPROJ/build.log" | tail -20
+    echo -e "${RED}FAIL${NC} (WebSocket sessions from Amalgame)"
+    exit 1
+fi
+# v0.38.0: WsSessions.UpgradeH1, a WebSocket endpoint on the HTTP/1.1 port.
+cp tests/ws_upgrade_h1_server.am "$AMPROJ/ws_upgrade_h1_server.am"
+(cd "$AMPROJ" && AMALGAME_PACKAGES_DIR="$BUILD_DIR/amcache" "$AMC" build ws_upgrade_h1_server.am -o ws_upgrade_h1_server > build_h1.log 2>&1) || true
+if [ -x "$AMPROJ/ws_upgrade_h1_server" ] && \
+   bash tests/ws_upgrade_h1_test.sh "$AMPROJ/ws_upgrade_h1_server" 18380 async && \
+   bash tests/ws_upgrade_h1_test.sh "$AMPROJ/ws_upgrade_h1_server" 18381 threads; then
+    echo -e "${GREEN}PASS${NC} (WsSessions.UpgradeH1: WebSocket on the HTTP port, fibers + threads)"
+else
+    grep -v "warning" "$AMPROJ/build_h1.log" | tail -20
+    echo -e "${RED}FAIL${NC} (WsSessions.UpgradeH1)"
+    exit 1
+fi
+fi
+
 # ── End-to-end (server + client as separate processes) ────────────
 echo -e "\n── End-to-end test (server + client) ──"
 build_test tests/server_test.am "$BUILD_DIR/server_test" || { echo "server build failed"; exit 1; }
@@ -1289,6 +1378,18 @@ else
     exit 1
 fi
 
+
+# ── One stop flag per process (v0.36.0) ──────────────────────────
+# The header is compiled into the program and every package object;
+# SIGTERM / RequestShutdown must reach the servers of all of them.
+echo -e "\n── Shared stop flag across units (shared_stop_test.sh) ──"
+if bash tests/shared_stop_test.sh "$RUNTIME_DIR" "$ASYNC_RUNTIME_DIR" "$TLS_RUNTIME_DIR" 18096; then
+    echo -e "${GREEN}PASS${NC} (SIGTERM / RequestShutdown reach every unit, handlers chain, deferred stop, SetReusePort)"
+else
+    echo -e "${RED}FAIL${NC} (shared stop flag)"
+    exit 1
+fi
+
 # ── Https.H1Serve smoke (v0.10.0) ────────────────────────────────
 # Verifies the TLS-terminating HTTP/1.1 server end-to-end:
 #   1. Generate a self-signed cert in BUILD_DIR (openssl one-liner).
@@ -1499,6 +1600,15 @@ if AMC="$AMC" FACADE_O="$BUILD_DIR/facade.o" AMC_RUNTIME="$RUNTIME_DIR" ASYNC_RT
     echo -e "${GREEN}PASS${NC} (wrong-name certificate refused, timeouts reported, reads survive GC signals)"
 else
     echo -e "${RED}FAIL${NC} (HttpClient HTTPS verification)"
+    exit 1
+fi
+
+# ── HttpClient on fibers + Deadline (v0.37.0, #36) ──
+echo -e "\n── HttpClient : parks its fiber, Deadline(ms) ──"
+if AMC="$AMC" FACADE_O="$BUILD_DIR/facade.o" AMC_RUNTIME="$RUNTIME_DIR" ASYNC_RT="$ASYNC_RUNTIME_DIR" TLS_RT="$TLS_RUNTIME_DIR" bash tests/client_deadline_test.sh; then
+    echo -e "${GREEN}PASS${NC} (deadline HTTP / HTTPS / connect, other fibers keep running during a request)"
+else
+    echo -e "${RED}FAIL${NC} (HttpClient deadline / fibers)"
     exit 1
 fi
 

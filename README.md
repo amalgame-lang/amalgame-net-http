@@ -92,8 +92,26 @@ let custom = HttpClient.Request("PATCH", "http://api.example.com/users/42")
     .Header("Authorization", "Bearer ...")
     .BodyJson("{\"name\":\"Bob\"}")
     .Timeout(120000)          // ms of silence before giving up (default 30000)
+    .Deadline(300000)         // ms for the whole request, whatever the server does (v0.37.0)
     .Send()
 ```
+
+**Timeout and deadline** (v0.37.0): `Timeout(ms)` bounds each silence (no
+byte from the server for that long), so a large slow download still comes
+through, but a server sending one byte now and then never triggers it.
+`Deadline(ms)` bounds the whole request: connect, TLS handshake, write and
+read together; past it the request stops with `StatusCode` 0 and
+`BodyText` `deadline`. The default is no deadline, as before. Both apply;
+the first to run out wins.
+
+**On fibers** (v0.37.0): called from an amalgame-async fiber (Mosaic
+`ServeAsync` / `ServeAsyncWorkers`, `WsSessions.ServeAsync`, Linux), a
+request parks its fiber on the socket while it connects, handshakes,
+writes and reads, so the other requests of the process keep being served.
+Until v0.36 it blocked the whole worker for the length of the call (a
+handler calling a slow API froze every other connection of that process).
+Only name resolution (`getaddrinfo`) still blocks the thread. Elsewhere
+(threads, the main thread, macOS, Windows) the thread waits, as before.
 
 Over `https://` the server is checked twice (v0.29.9): its certificate
 must chain to a CA of the system store **and** be issued for the host in
@@ -116,6 +134,157 @@ uses the absolute form. Proxy credentials go as `Proxy-Authorization:
 Basic`; a refusal is reported (`proxy refused the tunnel (407)`). Only
 `http://` proxies are supported: `socks5://` or `https://` is reported as
 such, never silently ignored. `DownloadToFile` follows the same proxy.
+
+### WebSocket sessions (v0.35.0)
+
+For servers that keep many long-lived WebSocket connections (device
+gateways, chargers, IoT, chat): `WsOptions` + `WsSessions`, one fiber per
+connection on one OS thread (Linux, epoll), or one thread per connection.
+
+```amalgame
+import Amalgame.Net.Http
+import Amalgame.Async
+
+let acceptor = (h: AmalgameWsHandshake) => {
+    // runs BEFORE the 101: path, query, any header, Basic credentials,
+    // client certificate, offered subprotocols
+    let id: string = WsHandshake.LastPathSegment(h)          // /ocpp/CP001 -> CP001
+    if (WsHandshake.BasicUser(h) != id || WsHandshake.BasicPassword(h) != "s3cret") {
+        return 401                                           // + WWW-Authenticate
+    }
+    return 0                                                 // accept
+}
+
+let handler = (s: AmalgameWsSession) => {
+    while (!WsSession.IsClosed(s)) {
+        let msg: string = WsSession.ReceiveText(s, 30000)    // timeout in ms
+        if (WsSession.TimedOut(s)) { WsSession.Ping(s, ""); continue }
+        if (WsSession.LastStatus(s) != 0) { break }           // closed / protocol error
+        WsSession.SendText(s, msg)
+    }
+    return 0
+}
+
+let opts = WsOptions.New(9000)
+WsOptions.WithProtocols(opts, "ocpp2.1,ocpp2.0.1,ocpp1.6")  // server preference order
+WsOptions.WithRequireProtocol(opts, true)                   // none in common -> 400
+WsOptions.WithAcceptor(opts, acceptor)
+// WsOptions.WithTls(opts, "cert.pem", "key.pem")           // wss://
+// WsOptions.WithClientCa(opts, "ca.pem", 2)                // client certificates required
+WsSessions.ServeAsync(opts, handler)
+```
+
+- **Before the upgrade** (`WsHandshake`): `Path`, `Query`, `Target`,
+  `Header(name)`, `RemoteAddr`, `BasicUser` / `BasicPassword`,
+  `LastPathSegment`, `OfferedProtocols`, `Offers(p)`, `SelectProtocol(p)`
+  (overrides the default choice: the first protocol of the server list the
+  client offers), `AddResponseHeader(name, value)`, `IsTls`,
+  `PeerCertSubject` / `PeerCertCommonName` / `PeerCertVerified`. The
+  acceptor returns `0` to accept or an HTTP status (400, 401, 403, 404,
+  429, 503...) to refuse. Without an acceptor every well-formed upgrade is
+  accepted. The server itself answers 400 to a malformed upgrade, 405 to
+  a non-GET, 426 to a `Sec-WebSocket-Version` other than 13, 403 to an
+  Origin outside `WithOrigins`, 503 past `WithMaxConnections`.
+- **After it** (`WsSession`): `ReceiveText(s, timeoutMs)` returns the next
+  text message or `""` with `LastStatus` 1 (timeout: a frame received in
+  part is kept, the next call resumes it), 2 (closed: `CloseCode()` has
+  the peer's code) or 3 (protocol error, answered with Close 1002 / 1007 /
+  1009); PINGs are answered; binary messages are skipped. `SendText` can
+  be called from several fibers or threads at once: frames never
+  interleave. `Ping`, `Close(code, reason)`, `Id`, `Subprotocol`, `Path`,
+  `RemoteAddr`, `PeerCertCommonName`, `MillisSinceLastReceive`,
+  `ReceivedMessages` / `SentMessages`, `Sleep(ms)` (a fiber sleep in
+  async mode, a thread sleep otherwise), `Handshake` (all the upgrade
+  data), `Conn` (the `WsConn` of the older API).
+- **Servers** (`WsSessions`): `ServeAsync(opts, handler)` serves until
+  SIGTERM / SIGINT / `Http1.RequestShutdown()` (then wakes every
+  connection fiber); `SpawnAsync(opts, handler)` only starts the accept
+  fiber and returns, so the same scheduler can run other fibers, such as
+  an HTTP API started with **`Http1.SpawnAsync(port, cfg, handler)`**;
+  run `Async.SchedulerRun()` yourself. `ServeThreads(opts, handler)`
+  serves with one thread per connection (any POSIX system).
+  `ActiveCount()` and `Find(id)` (reach an open session from elsewhere to
+  push a message).
+- Async mode reads park the fiber on epoll; a writer never registers the
+  socket with epoll (amalgame-async keeps one waiter per descriptor, owned
+  by the reading fiber): on a full socket buffer it polls and sleeps
+  1-2 ms. Each connection costs a 64 KiB fiber stack plus its buffers.
+  The TLS handshake runs inside the connection's fiber or thread, bounded
+  by `WithHandshakeTimeoutMs` (10 s default).
+- Options: `WithProtocols`, `WithRequireProtocol`, `WithOrigins`,
+  `WithTls`, `WithClientCa(caFile, mode)` (0 off, 1 optional, 2
+  required), `WithTlsMinVersion(12|13)`, `WithHandshakeTimeoutMs`,
+  `WithWriteTimeoutMs`, `WithMaxConnections`, `WithMaxMessageBytes`,
+  `WithBacklog` (1024 default), `WithAcceptor`, `WithQuiet`.
+- Not on Windows yet (the functions exist and return an error).
+
+**On the HTTP port** (v0.38.0): `WsSessions.UpgradeH1(conn, opts, extraHeaders, handler)`
+turns a request the HTTP/1.1 server has already read into a session, so a
+WebSocket endpoint lives on the same port, in the same worker, next to the
+HTTP routes (no second server, no second port):
+
+```amalgame
+let opts = WsOptions.New(0)                 // the port is not used here
+WsOptions.WithProtocols(opts, "chat.v2,chat.v1")
+let handler = conn => {
+    let req: HttpRequest = HttpRequest.FromH1Conn(conn)
+    if (req.Path == "/ws") {
+        WsSessions.UpgradeH1(conn, opts, "", wsHandler)   // 1 upgraded, 0 refused
+        return 0
+    }
+    HttpResponse.New().Text("hello").WriteToH1Conn(conn)
+    return 0
+}
+Http1.ServeAsync(8080, handler)
+```
+
+- The options that apply: subprotocols, origins, acceptor, write timeout,
+  message cap, connection cap. The connection is already open, TLS
+  included, so the port, TLS and backlog options are not used.
+- `extraHeaders` adds header lines to the 101 or to a refusal, each ending
+  with CRLF (`"Set-Cookie: sid=...\r\n"`).
+- After the call the connection belongs to the session: write nothing
+  more on it. The HTTP server closes it when the handler returns.
+- On `Http1.ServeAsync*` the session parks the connection's fiber. On
+  `ServeMt`, `ServePool` and the HTTPS servers it uses the connection's
+  thread.
+- Bytes the client sent right after its request are kept.
+- It returns -1 (nothing sent) where sessions are not available
+  (Windows, no OpenSSL).
+
+### Stopping: SIGTERM / SIGINT (v0.36.0)
+
+Every `Serve*` installs a SIGTERM / SIGINT handler; the first signal
+stops every net-http server of the process (accept loops return,
+async connections are cancelled). `Http1.RequestShutdown()` does the
+same from code, `Http1.IsStopping()` tells whether it happened.
+
+- **One flag per process.** The flag, the listener list and the
+  handler are shared by the program and every package that uses
+  net-http (amalgame-web, amalgame-ev-ocpp...). Before v0.36.0 each
+  package had its own copy: a server started from one package did not
+  stop on a signal caught by the handler of another, so an app that
+  combined, say, a Mosaic server and an OCPP CSMS kept running after
+  SIGTERM.
+- **Other handlers keep running.** If a handler was installed before
+  net-http's (by the app or another library), net-http calls it after
+  its own; installing net-http's again after someone replaced it does
+  the same. The order of installation no longer matters.
+- **Deferred stop.** `Http1.DeferSignalStop(true)`: a signal only sets
+  `Http1.SignalReceived()`; the caller runs its own graceful stop
+  (refuse new work, finish or close what is in progress), then calls
+  `Http1.RequestShutdown()`, which stops all servers. A second signal
+  stops at once. amalgame-ev-ocpp's CSMS uses it.
+- **SO_REUSEPORT.** Listeners set SO_REUSEPORT (with SO_REUSEADDR) so
+  that several listeners can share a port: Mosaic `ServeAsyncWorkers`
+  (one process per core) and zero-downtime restarts rely on it. The
+  flip side: a second instance started on the same port binds without
+  error and the kernel splits the connections between the two. A
+  server that must be alone on its port can call
+  `Http1.SetReusePort(false)` before it listens (process-wide, for the
+  listeners opened afterwards; do not use it with `ServeAsyncWorkers`).
+- Objects compiled against an older header (a stale package cache)
+  keep their own flag, as before; clear the cache to rebuild them.
 
 ## Classes
 

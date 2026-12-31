@@ -1,0 +1,77 @@
+// Client side of tests/client_deadline_test.sh (v0.37.0, #36).
+//
+// Environment : CD_URL, CD_TIMEOUT (ms of silence), CD_DEADLINE (ms in
+// total, 0 = none), CD_MODE :
+//   plain : one request on the main thread ;
+//   fiber : the request runs in an amalgame-async fiber while a second
+//           fiber ticks every 20 ms ; the client must park its fiber, so
+//           the ticker keeps running during the request.
+// Output : status=<code> ms=<elapsed> ticks=<ticks during the request> text=<body or error>
+
+namespace Tests
+
+import Amalgame.Collections
+import Amalgame.String
+import Amalgame.Net
+import Amalgame.Net.Http
+
+@c {
+    #include <stdlib.h>
+    #include <string.h>
+    #include "Amalgame_Async.h"
+    #include <time.h>
+    static long cd_now_ms(void) {
+        struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+        return (long) t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+    }
+    static const char* cd_env(const char* k, const char* d) { const char* v = getenv(k); return v ? v : d; }
+}
+
+public class Program {
+    public static void Main(string[] args) {
+        var url: string = ""
+        var mode: string = ""
+        var timeoutMs: int = 30000
+        var deadlineMs: int = 0
+        @c {
+            url = (code_string) cd_env("CD_URL", "");
+            mode = (code_string) cd_env("CD_MODE", "plain");
+            timeoutMs = atol(cd_env("CD_TIMEOUT", "30000"));
+            deadlineMs = atol(cd_env("CD_DEADLINE", "0"));
+        }
+        let log: List<string> = new List<string>()
+        let done: List<string> = new List<string>()
+        let fetch = (_x: int) => {
+            var t0: int = 0
+            @c { t0 = cd_now_ms(); }
+            let ticksBefore: int = log.Count()
+            let r: HttpResponse = HttpClient.Request("GET", url).Timeout(timeoutMs).Deadline(deadlineMs).Send()
+            var ms: int = 0
+            @c { ms = cd_now_ms() - t0; }
+            let ticks: int = log.Count() - ticksBefore
+            Console.WriteLine("status=" + String_FromInt(r.StatusCode) + " ms=" + String_FromInt(ms)
+                + " ticks=" + String_FromInt(ticks) + " text=" + String_Trim(r.BodyText))
+            done.Add("done")
+            return 0
+        }
+        if (mode == "fiber") {
+            let ticker = (_x: int) => {
+                var i: int = 0
+                while (i < 400) {
+                    if (done.Count() > 0) { return 0 }
+                    log.Add("t")
+                    @c { Amalgame_Async_FiberSleep(20); }
+                    i = i + 1
+                }
+                return 0
+            }
+            @c {
+                Amalgame_Async_FiberSpawn(fetch, 0);
+                Amalgame_Async_FiberSpawn(ticker, 0);
+                Amalgame_Async_SchedulerRun();
+            }
+        } else {
+            fetch(0)
+        }
+    }
+}

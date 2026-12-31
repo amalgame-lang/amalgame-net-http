@@ -1591,6 +1591,15 @@ else
     exit 1
 fi
 
+# ── HttpClient on fibers + Deadline (v0.37.0, #36) ──
+echo -e "\n── HttpClient : parks its fiber, Deadline(ms) ──"
+if AMC="$AMC" FACADE_O="$BUILD_DIR/facade.o" AMC_RUNTIME="$RUNTIME_DIR" ASYNC_RT="$ASYNC_RUNTIME_DIR" TLS_RT="$TLS_RUNTIME_DIR" bash tests/client_deadline_test.sh; then
+    echo -e "${GREEN}PASS${NC} (deadline HTTP / HTTPS / connect, other fibers keep running during a request)"
+else
+    echo -e "${RED}FAIL${NC} (HttpClient deadline / fibers)"
+    exit 1
+fi
+
 # ── HttpClient through an HTTP proxy (v0.30.0) ──
 echo -e "\n── HttpClient through a proxy (CONNECT, credentials, NO_PROXY) ──"
 if AMC="$AMC" FACADE_O="$BUILD_DIR/facade.o" AMC_RUNTIME="$RUNTIME_DIR" ASYNC_RT="$ASYNC_RUNTIME_DIR" TLS_RT="$TLS_RUNTIME_DIR" bash tests/proxy_test.sh; then

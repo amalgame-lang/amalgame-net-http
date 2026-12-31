@@ -875,6 +875,8 @@ static void amws_fill_peer_cert(AmalgameWsSession* s) {
 
 /* Parse + validate the head, run the acceptor, answer 101 or an error.
  * 1 upgraded, 0 refused / failed (response already sent if possible). */
+static int amws_upgrade_checks(AmalgameWsSession* s);
+
 static int amws_upgrade(AmalgameWsSession* s, i64 deadline) {
     size_t hlen = 0;
     int r = amws_read_head(s, deadline, &hlen);
@@ -935,6 +937,15 @@ static int amws_upgrade(AmalgameWsSession* s, i64 deadline) {
         }
         line = le + 2;
     }
+    return amws_upgrade_checks(s);
+}
+
+/* v0.38.0: the checks once the request head is parsed, shared with
+ * WsSessions.UpgradeH1 (a head the H1 server already read): validate the
+ * upgrade, run the acceptor, answer 101 or an error. 1 upgraded, 0
+ * refused / failed (the answer, if any, is sent). */
+static int amws_upgrade_checks(AmalgameWsSession* s) {
+    AmalgameWsHandshake* h = s->hs;
     if (strcmp(h->method, "GET") != 0) { amws_respond_status(s, 405, "Allow: GET\r\n"); return 0; }
     const char* up = Amalgame_Net_Http_WsHandshake_Header(h, "Upgrade");
     const char* key = Amalgame_Net_Http_WsHandshake_Header(h, "Sec-WebSocket-Key");
@@ -1110,7 +1121,8 @@ static inline AmalgameWsSession* Amalgame_Net_Http_WsSessions_Find(i64 id) {
     return found;
 }
 
-static void amws_run_conn(amws_server* srv, int cfd, const char* remote, int async_io) {
+/* A new session on `cfd`, counted and tracked (WsSessions.Find). */
+static AmalgameWsSession* amws_session_new(AmalgameWsOptions* opts, int cfd, const char* remote, int async_io) {
     AmalgameWsSession* s = (AmalgameWsSession*) GC_MALLOC(sizeof(*s));
     memset(s, 0, sizeof(*s));
     s->conn = (AmalgameWsConn*) GC_MALLOC(sizeof(AmalgameWsConn));
@@ -1123,7 +1135,7 @@ static void amws_run_conn(amws_server* srv, int cfd, const char* remote, int asy
     s->hs->chosen = "";
     s->hs->method = ""; s->hs->target = ""; s->hs->path = ""; s->hs->query = "";
     s->hs->peer_subject = ""; s->hs->peer_cn = "";
-    s->opts = srv->opts;
+    s->opts = opts;
     s->async_io = async_io;
     pthread_mutex_init(&s->wlock, NULL);
     pthread_mutex_init(&s->iolock, NULL);
@@ -1132,6 +1144,11 @@ static void amws_run_conn(amws_server* srv, int cfd, const char* remote, int asy
     s->id = __atomic_add_fetch(&amws_next_id, 1, __ATOMIC_SEQ_CST);
     if (async_io) s->fiber = _amasync_sched.current;
     amws_track(s);
+    return s;
+}
+
+static void amws_run_conn(amws_server* srv, int cfd, const char* remote, int async_io) {
+    AmalgameWsSession* s = amws_session_new(srv->opts, cfd, remote, async_io);
 
     i64 deadline = amws_now_ms() + srv->opts->handshake_timeout_ms;
     int ok = 1;
@@ -1157,6 +1174,117 @@ static void amws_run_conn(amws_server* srv, int cfd, const char* remote, int asy
     s->fiber = NULL;
     __atomic_sub_fetch(&amws_active, 1, __ATOMIC_SEQ_CST);
     s->rbuf = NULL; s->msg = NULL;
+}
+
+/* v0.38.0 — WebSocket on an HTTP/1.1 connection the H1 server has
+ * already read: an endpoint served on the same port, by the same worker
+ * and in the same fiber as the HTTP routes (amalgame-web's WebApp.Ws).
+ *
+ *   conn          the H1Conn handle of the server handler (the int it gets)
+ *   opts          subprotocols, origins, acceptor, write timeout, message
+ *                 cap, connection cap; port / TLS / backlog are not used
+ *                 (the connection is already there, TLS included); NULL =
+ *                 defaults
+ *   extraHeaders  header lines added to the 101 or to a refusal, each
+ *                 ending with CRLF ("Set-Cookie: ...\r\n"); "" or NULL = none
+ *   handler       Closure<AmalgameWsSession, int>, as for ServeAsync
+ *
+ * Returns 1 when the connection was upgraded (the handler ran and has
+ * returned), 0 when the request was refused or the connection failed
+ * (the HTTP answer, if any, is sent). Either way the session owned the
+ * connection: the caller writes nothing more, and the H1 server closes
+ * it after its handler returns (keep-alive off). Inside a fiber
+ * (Http1.ServeAsync*) the session parks that fiber; on a thread server
+ * (ServeMt, ServePool, HTTPS) it uses the thread. Bytes the client sent
+ * right after its request (a first frame) are kept. */
+static inline i64 Amalgame_Net_Http_WsSessions_UpgradeH1(i64 conn, AmalgameWsOptions* opts,
+                                                         code_string extraHeaders,
+                                                         AmalgameClosure* handler) {
+    AmalgameH1Conn* c = (AmalgameH1Conn*)(intptr_t) conn;
+    if (!c || c->fd < 0 || !handler) return 0;
+    if (!opts) opts = Amalgame_Net_Http_WsOptions_New(0);
+    /* The connection ends with the session: the H1 loop must neither
+     * answer this request nor read another one. */
+    c->keep_alive = 0;
+    c->response_sent = 1;
+    c->streaming = 1;
+    int fl = fcntl(c->fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(c->fd, F_SETFL, fl | O_NONBLOCK);
+
+    AmalgameWsSession* s = amws_session_new(opts, c->fd, c->remote_addr, c->async_io ? 1 : 0);
+    AmalgameWsHandshake* h = s->hs;
+    s->conn->ssl = c->ssl;
+    h->tls = c->ssl ? 1 : 0;
+    h->method = amws_strdup(c->method ? c->method : "");
+    h->target = amws_strdup(c->raw_target ? c->raw_target : (c->path ? c->path : ""));
+    {
+        const char* q = strchr(h->target, '?');
+        size_t pl = q ? (size_t)(q - h->target) : strlen(h->target);
+        h->path = amws_pct_decode(h->target, pl);
+        h->query = amws_strdup(q ? q + 1 : "");
+    }
+    for (int i = 0; i < c->header_count && i < AMALGAME_H1_MAX_HEADERS; i++) {
+        const char* name = c->headers[i].name;
+        const char* v = c->headers[i].value ? c->headers[i].value : "";
+        if (!name || !name[0]) continue;
+        int merged = 0;
+        for (int j = 0; j < h->nhdr; j++) {
+            if (strcasecmp(h->hname[j], name) == 0) {        /* repeated: join with ", " */
+                size_t a = strlen(h->hval[j]), vl = strlen(v);
+                char* jn = (char*) GC_MALLOC_ATOMIC(a + vl + 3);
+                memcpy(jn, h->hval[j], a); memcpy(jn + a, ", ", 2); memcpy(jn + a + 2, v, vl + 1);
+                h->hval[j] = jn;
+                merged = 1;
+                break;
+            }
+        }
+        if (!merged && h->nhdr < AMWS_MAX_HEADERS) {
+            h->hname[h->nhdr] = amws_strdup(name);
+            h->hval[h->nhdr] = amws_strdup(v);
+            h->nhdr++;
+        }
+    }
+    if (extraHeaders && extraHeaders[0]) {
+        size_t el = strlen(extraHeaders);
+        if (el >= 2 && extraHeaders[el - 2] == '\r' && extraHeaders[el - 1] == '\n') {
+            h->extra = amws_strdup(extraHeaders);
+        } else {
+            char* e = (char*) GC_MALLOC_ATOMIC(el + 3);
+            memcpy(e, extraHeaders, el); memcpy(e + el, "\r\n", 3);
+            h->extra = e;
+        }
+    }
+    /* What the client sent after its request (no Content-Length on a
+     * GET): the start of its first frame. The H1 parser kept it twice,
+     * for the handler (pending) and for its next request (carry). */
+    if (c->pending && c->pending_len > 0) {
+        size_t n = (size_t) c->pending_len;
+        s->rcap = n > 16384 ? n : 16384;
+        s->rbuf = (unsigned char*) GC_MALLOC_ATOMIC(s->rcap);
+        memcpy(s->rbuf, c->pending, n);
+        s->rlen = n;
+        s->rpos = 0;
+    }
+    amalgame_h1_carry_drop(c);
+
+    int ok = amws_upgrade_checks(s);
+    if (ok) {
+        AmalgameClosure_call1(handler, (void*) s);
+        if (!s->conn->closed && s->conn->fd >= 0) amws_send_close(s, 1000, NULL);
+    }
+    /* The H1 server closes the socket (and frees its SSL) afterwards:
+     * detach them from the session, under the I/O lock a thread pushing
+     * to this session (WsSessions.Find) would hold. */
+    if (!s->async_io) pthread_mutex_lock(&s->iolock);
+    s->conn->closed = 1;
+    s->conn->ssl = NULL;
+    s->conn->fd = -1;
+    if (!s->async_io) pthread_mutex_unlock(&s->iolock);
+    amws_untrack(s);
+    s->fiber = NULL;
+    __atomic_sub_fetch(&amws_active, 1, __ATOMIC_SEQ_CST);
+    s->rbuf = NULL; s->msg = NULL;
+    return ok ? 1 : 0;
 }
 
 static inline i64 Amalgame_Net_Http_WsSessions_ActiveCount(void) {
@@ -1350,6 +1478,7 @@ static inline i64 Amalgame_Net_Http_WsSessions_SpawnAsync(AmalgameWsOptions* o, 
 static inline i64 Amalgame_Net_Http_WsSessions_ServeThreads(AmalgameWsOptions* o, AmalgameClosure* h) { (void)o; (void)h; fprintf(stderr, "WsSessions: needs OpenSSL on a POSIX system\n"); return -3; }
 static inline i64 Amalgame_Net_Http_WsSessions_ActiveCount(void) { return 0; }
 static inline AmalgameWsSession* Amalgame_Net_Http_WsSessions_Find(i64 id) { (void)id; return NULL; }
+static inline i64 Amalgame_Net_Http_WsSessions_UpgradeH1(i64 c, AmalgameWsOptions* o, code_string e, AmalgameClosure* h) { (void)c; (void)o; (void)e; (void)h; return -1; }   /* -1: not available here, nothing sent */
 static inline code_string Amalgame_Net_Http_WsSession_ReceiveText(AmalgameWsSession* s, i64 t) { (void)s; (void)t; return ""; }
 static inline i64 Amalgame_Net_Http_WsSession_LastStatus(AmalgameWsSession* s) { (void)s; return 2; }
 static inline code_bool Amalgame_Net_Http_WsSession_TimedOut(AmalgameWsSession* s) { (void)s; return 0; }

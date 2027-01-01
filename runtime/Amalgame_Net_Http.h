@@ -456,25 +456,43 @@ static void amalgame_net_http_sig_entry(int sig, siginfo_t* info, void* uc) {
 }
 #endif
 
+/* v0.38.2: the list is read by the signal handler, without a lock, while
+ * threads open and close listeners. So an entry never moves:
+ *   - unregister leaves -1 in the slot. It used to move the last entry
+ *     there and shrink the list: when the handler closed listener A and
+ *     A's server returned before the handler reached B, B was moved behind
+ *     it and its accept() was never woken;
+ *   - register fills the slot before the count covers it, and one thread at
+ *     a time: two servers started together could write the same slot, and
+ *     the handler never knew one of them.
+ * The handler does not take the lock. */
+int amalgame_net_http_listen_lock __attribute__((weak)) = 0;
+
 static void amalgame_net_http_register_listen_fd(int fd) {
     if (fd < 0) return;
-    if (amalgame_net_http_listen_fd_count >= AMALGAME_NH_MAX_LISTEN_FDS) {
-        /* Quietly drop excess registrations — eight concurrent
-         * listeners is more than any realistic app needs. */
-        return;
+    while (__sync_lock_test_and_set(&amalgame_net_http_listen_lock, 1)) { /* spin */ }
+    int n = amalgame_net_http_listen_fd_count, slot = 0;
+    while (slot < n && amalgame_net_http_listen_fds[slot] >= 0) slot++;
+    /* Quietly drop excess registrations — eight concurrent listeners is
+     * more than any realistic app needs. */
+    if (slot < AMALGAME_NH_MAX_LISTEN_FDS) {
+        amalgame_net_http_listen_fds[slot] = fd;
+        __sync_synchronize();
+        if (slot == n) amalgame_net_http_listen_fd_count = n + 1;
     }
-    amalgame_net_http_listen_fds[amalgame_net_http_listen_fd_count++] = fd;
+    __sync_lock_release(&amalgame_net_http_listen_lock);
 }
 
 static void amalgame_net_http_unregister_listen_fd(int fd) {
     if (fd < 0) return;
+    while (__sync_lock_test_and_set(&amalgame_net_http_listen_lock, 1)) { /* spin */ }
     for (int i = 0; i < amalgame_net_http_listen_fd_count; i++) {
         if (amalgame_net_http_listen_fds[i] == fd) {
-            amalgame_net_http_listen_fds[i] =
-                amalgame_net_http_listen_fds[--amalgame_net_http_listen_fd_count];
-            return;
+            amalgame_net_http_listen_fds[i] = -1;
+            break;
         }
     }
+    __sync_lock_release(&amalgame_net_http_listen_lock);
 }
 
 /* Install the SIGTERM + SIGINT handler.  Idempotent — calling

@@ -1594,6 +1594,15 @@ else
     exit 1
 fi
 
+# ── A stop reaches every listener (v0.38.2) ──
+echo -e "\n── Listener list during a stop ──"
+if AMC_RUNTIME="$RUNTIME_DIR" ASYNC_RT="$ASYNC_RUNTIME_DIR" TLS_RT="$TLS_RUNTIME_DIR" bash tests/listen_list_test.sh; then
+    echo -e "${GREEN}PASS${NC} (no listener missed)"
+else
+    echo -e "${RED}FAIL${NC} (a listener was missed)"
+    exit 1
+fi
+
 # ── ServePool returns after SIGTERM, whatever its clients do (v0.38.1) ──
 echo -e "\n── ServePool stop ──"
 if AMC_RUNTIME="$RUNTIME_DIR" ASYNC_RT="$ASYNC_RUNTIME_DIR" TLS_RT="$TLS_RUNTIME_DIR" bash tests/pool_stop_test.sh; then

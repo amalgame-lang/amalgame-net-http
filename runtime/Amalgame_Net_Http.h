@@ -3394,7 +3394,7 @@ static inline void Amalgame_Net_Http_H1Conn_Respond(AmalgameH1Conn* c,
      * keep-alive mode (v0.5.0). The dispatch loop sets keep_alive=1
      * after parsing a request whose `Connection` header allows
      * reuse (HTTP/1.1 default = keep-alive; HTTP/1.0 default = close). */
-    const char* conn_hdr = c->keep_alive ? "keep-alive" : "close";
+    const char* conn_hdr = (c->keep_alive && !amalgame_net_http_stopping) ? "keep-alive" : "close";
     char header[1024];
     int header_len = snprintf(header, sizeof(header),
         "HTTP/1.1 %lld %s\r\n"
@@ -3473,7 +3473,7 @@ static inline void Amalgame_Net_Http_H1Conn_RespondFull(AmalgameH1Conn* c,
     }
 
     size_t blen = body ? strlen(body) : 0;
-    const char* conn_hdr = c->keep_alive ? "keep-alive" : "close";
+    const char* conn_hdr = (c->keep_alive && !amalgame_net_http_stopping) ? "keep-alive" : "close";
 
     /* Status line + Content-Length + Connection (caller-managed
      * headers come after). Buffer is generous — 256 bytes covers
@@ -3559,7 +3559,7 @@ static inline int amalgame_h1_send_response(AmalgameH1Conn* c,
     }
 
     const char* ctype = (ct && ct[0]) ? ct : "application/octet-stream";
-    const char* conn_hdr = c->keep_alive ? "keep-alive" : "close";
+    const char* conn_hdr = (c->keep_alive && !amalgame_net_http_stopping) ? "keep-alive" : "close";
     char header[1024];
     int header_len = snprintf(header, sizeof(header),
         "HTTP/1.1 %lld %s\r\n"
@@ -3644,7 +3644,7 @@ static inline void Amalgame_Net_Http_H1Conn_RespondBytesFull(AmalgameH1Conn* c,
     const char* body = (const char*)(uintptr_t) body_ptr;
     size_t blen = (body_len > 0) ? (size_t) body_len : 0;
     const char* reason = amalgame_h1_reason_phrase(status);
-    const char* conn_hdr = c->keep_alive ? "keep-alive" : "close";
+    const char* conn_hdr = (c->keep_alive && !amalgame_net_http_stopping) ? "keep-alive" : "close";
     char start[256];
     int start_len = snprintf(start, sizeof(start),
         "HTTP/1.1 %lld %s\r\n"
@@ -3709,7 +3709,7 @@ static inline i64 Amalgame_Net_Http_H1Conn_RespondFileRange(AmalgameH1Conn* c,
     if (got != (size_t) n) return -1;
     buf[got] = 0;
     const char* reason = amalgame_h1_reason_phrase(status);
-    const char* conn_hdr = c->keep_alive ? "keep-alive" : "close";
+    const char* conn_hdr = (c->keep_alive && !amalgame_net_http_stopping) ? "keep-alive" : "close";
     char start[256];
     int start_len = snprintf(start, sizeof(start),
         "HTTP/1.1 %lld %s\r\n"
@@ -3912,6 +3912,15 @@ static inline int amalgame_h1_request_keep_alive(AmalgameH1Conn* c) {
         }
     }
     return default_keep;
+}
+
+/* v0.38.1: what the keep-alive loops ask. Once the server is stopping the
+ * answer is no, so the response says `Connection: close` and the loop ends.
+ * The loops never looked at the stop flag: a client sending requests faster
+ * than the idle timeout kept its connection, and the thread serving it, for
+ * as long as it liked. */
+static inline int amalgame_h1_next_request_ok(AmalgameH1Conn* c) {
+    return !amalgame_net_http_stopping && amalgame_h1_request_keep_alive(c);
 }
 
 /* ── Http1.Serve(port, handler) — high-level entry point ─────────
@@ -4238,9 +4247,9 @@ static inline i64 Amalgame_Net_Http_HttpsH1Server_ServeConnOn(
     while (1) {
         int parsed = amalgame_h1_parse_request(conn);
         if (parsed <= 0) break;
-        conn->keep_alive = keep_alive_enabled ? amalgame_h1_request_keep_alive(conn) : 0;
+        conn->keep_alive = keep_alive_enabled ? amalgame_h1_next_request_ok(conn) : 0;
         AmalgameClosure_call1(handler, (void*) conn);
-        if (!conn->keep_alive) break;
+        if (!conn->keep_alive || amalgame_net_http_stopping) break;
         Amalgame_Net_Http_H1Conn_ResetForReuse(conn);
     }
     Amalgame_Net_Http_H1Conn_Close(conn);
@@ -4551,9 +4560,9 @@ static void* amalgame_h1_async_conn_fn(void* env, void* arg) {
         int p = amalgame_h1_parse_request(conn);
         if (p <= 0) break;
         conn->keep_alive =
-            keep_alive_enabled ? amalgame_h1_request_keep_alive(conn) : 0;
+            keep_alive_enabled ? amalgame_h1_next_request_ok(conn) : 0;
         AmalgameClosure_call1(ctx->handler, (void*) conn);
-        if (!conn->keep_alive) break;
+        if (!conn->keep_alive || amalgame_net_http_stopping) break;
         /* ResetForReuse preserves fd + config + keep_alive — size
          * limits apply to every request on the connection. */
         Amalgame_Net_Http_H1Conn_ResetForReuse(conn);
@@ -4888,9 +4897,9 @@ static void* amalgame_h1_mt_with_worker(void* p) {
         int parsed = amalgame_h1_parse_request(a->conn);
         if (parsed <= 0) break;
         a->conn->keep_alive = keep_alive_enabled
-            ? amalgame_h1_request_keep_alive(a->conn) : 0;
+            ? amalgame_h1_next_request_ok(a->conn) : 0;
         AmalgameClosure_call1(a->handler, (void*)a->conn);
-        if (!a->conn->keep_alive) break;
+        if (!a->conn->keep_alive || amalgame_net_http_stopping) break;
         /* Switch SO_RCVTIMEO to idle_timeout for the wait on the
          * next request. */
         if (a->config && a->config->idle_timeout_sec > 0) {
@@ -4995,11 +5004,13 @@ static inline i64 Amalgame_Net_Http_Http1_ServeMtWith(i64 port,
  * pool comfortably above the expected count of concurrent long-lived
  * streams.
  *
- * Graceful shutdown: the calling thread runs one of the worker loops, so
- * ServePool BLOCKS until SIGTERM/SIGINT flips amalgame_net_http_stopping
- * and shutdown(2) on the listen fd wakes every blocked accept(). The
- * detached sibling workers observe the flag and exit too; an in-flight
- * request finishes first (the stop check is at the top of each loop).
+ * Graceful shutdown: ServePool BLOCKS until SIGTERM/SIGINT flips
+ * amalgame_net_http_stopping and shutdown(2) on the listen fd wakes every
+ * blocked accept(). The calling thread serves no connection (v0.38.1): it
+ * waits for the stop, then for the requests inside their handler, at most
+ * AMALGAME_POOL_DRAIN_MS, and returns. Idle keep-alive connections and
+ * unfinished handshakes do not delay it. The detached workers observe the
+ * flag and exit too.
  */
 typedef struct amalgame_pool_ctx {
     void*                        srv;       /* AmalgameH1Server* | AmalgameHttpsH1Server* */
@@ -5007,7 +5018,23 @@ typedef struct amalgame_pool_ctx {
     AmalgameClosure*             handler;
     AmalgameNetHttpServerConfig* config;    /* may be NULL (HTTPS path passes NULL) */
     int                          idle_sec;
+    volatile int                 busy;      /* v0.38.1: requests inside the handler */
 } amalgame_pool_ctx;
+
+/* v0.38.1: how long ServePool waits, once stopping, for the requests that
+ * are inside their handler. */
+#ifndef AMALGAME_POOL_DRAIN_MS
+#define AMALGAME_POOL_DRAIN_MS 5000
+#endif
+#define AMALGAME_POOL_TICK_MS 100
+static void amalgame_pool_tick(void) {
+#ifdef _WIN32
+    Sleep(AMALGAME_POOL_TICK_MS);
+#else
+    struct timespec ts; ts.tv_sec = 0; ts.tv_nsec = AMALGAME_POOL_TICK_MS * 1000000L;
+    nanosleep(&ts, NULL);   /* a signal cuts it short: the caller loops */
+#endif
+}
 
 /* Serve ONE accepted connection with the keep-alive request loop.
  * Mirrors amalgame_h1_mt_with_worker / HttpsH1Server_ServeConnOn; works
@@ -5027,9 +5054,11 @@ static void amalgame_pool_serve_one(AmalgameH1Conn* conn, amalgame_pool_ctx* c) 
     while (1) {
         int parsed = amalgame_h1_parse_request(conn);
         if (parsed <= 0) break;
-        conn->keep_alive = keep ? amalgame_h1_request_keep_alive(conn) : 0;
+        conn->keep_alive = keep ? amalgame_h1_next_request_ok(conn) : 0;
+        __sync_add_and_fetch(&c->busy, 1);
         AmalgameClosure_call1(c->handler, (void*) conn);
-        if (!conn->keep_alive) break;
+        __sync_sub_and_fetch(&c->busy, 1);
+        if (!conn->keep_alive || amalgame_net_http_stopping) break;
         Amalgame_Net_Http_H1Conn_ResetForReuse(conn);
     }
     Amalgame_Net_Http_H1Conn_Close(conn);
@@ -5086,11 +5115,11 @@ static inline i64 amalgame_serve_pool_run(void* srv, int is_https,
      * this keeps a large pool's address-space footprint modest. */
     pthread_attr_setstacksize(&attr, 1024 * 1024);
 
-    /* Spawn n-1 sibling workers; the calling thread runs the n-th loop so
-     * ServePool blocks until shutdown. No join needed — siblings are
-     * detached and exit on the stopping flag. */
-    int started = 1;   /* the caller's own loop, below, counts as one worker */
-    for (int i = 0; i < n - 1; i++) {
+    /* Spawn the n workers; the calling thread only waits for the stop (see
+     * below). No join needed — workers are detached and exit on the
+     * stopping flag. */
+    int started = 0;
+    for (int i = 0; i < n; i++) {
         pthread_t th;
         if (GC_pthread_create(&th, &attr, amalgame_pool_worker, ctx) != 0) {
             /* Ran out of thread resources before reaching n — serve with
@@ -5100,6 +5129,8 @@ static inline i64 amalgame_serve_pool_run(void* srv, int is_https,
         started++;
     }
     pthread_attr_destroy(&attr);
+    int inline_worker = started == 0;   /* no thread at all: serve from here */
+    if (inline_worker) started = 1;
     /* Surface the effective pool size: silent under-provisioning (e.g. the
      * systemd TasksMax cap or RLIMIT_NPROC clipping the pool) would otherwise
      * read as "fine" while concurrency is quietly lower than configured. */
@@ -5111,7 +5142,19 @@ static inline i64 amalgame_serve_pool_run(void* srv, int is_https,
         fprintf(stdout, "ServePool: %d worker threads ready.\n", started);
     }
     fflush(stdout); fflush(stderr);
-    amalgame_pool_worker(ctx);   /* run on the caller's thread; blocks until stopping */
+    if (inline_worker) { amalgame_pool_worker(ctx); return 0; }
+    /* v0.38.1: the calling thread used to run one of the worker loops, so
+     * the return of ServePool, and with it the end of the process, waited
+     * for whatever connection that thread happened to serve: a keep-alive
+     * client still sending, a peer that does not read its response. In
+     * production a restart hung until systemd killed the process, 90 s
+     * later. It now serves nothing. */
+    while (!amalgame_net_http_stopping) amalgame_pool_tick();
+    /* Let the requests that are inside their handler finish, all of them
+     * and not only the caller's, for a bounded time. */
+    for (int ms = 0; ms < AMALGAME_POOL_DRAIN_MS
+                     && __sync_add_and_fetch(&ctx->busy, 0) > 0; ms += AMALGAME_POOL_TICK_MS)
+        amalgame_pool_tick();
     return 0;
 }
 
@@ -5223,9 +5266,9 @@ static inline i64 Amalgame_Net_Http_Http1_ServeWith(
         while (1) {
             int parsed = amalgame_h1_parse_request(conn);
             if (parsed <= 0) break;
-            conn->keep_alive = keep_alive_enabled ? amalgame_h1_request_keep_alive(conn) : 0;
+            conn->keep_alive = keep_alive_enabled ? amalgame_h1_next_request_ok(conn) : 0;
             AmalgameClosure_call1(handler, (void*)conn);
-            if (!conn->keep_alive) break;
+            if (!conn->keep_alive || amalgame_net_http_stopping) break;
             /* Honor the configured idle timeout for the next-request
              * wait. If idle_timeout differs from body/header timeout,
              * swap to the dedicated value here. */

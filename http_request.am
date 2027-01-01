@@ -94,42 +94,89 @@ public class HttpRequest {
     public string BodyText() { return this.Body }
 
     // Extract a cookie value by name from the Cookie: header.
+    // v0.38.3: one pass over the header, no Split / Trim / Substring;
+    // the only allocation is the value returned (about six per call
+    // before). Same rules: pairs split on ';', each trimmed of C-locale
+    // whitespace, key = text before the first '=', first match wins.
     public string Cookie(string name) {
         let raw: string = this.Header("cookie")
         if (String_Length(raw) == 0) { return "" }
-        let parts: List<string> = String_Split(raw, ";")
-        let pn: int = parts.Count()
-        for i in 0..pn {
-            let p: string = String_Trim(parts.Get(i))
-            let eq: int = String_IndexOf(p, "=")
-            if (eq < 0) { continue }
-            let k: string = String_Substring(p, 0, eq)
-            if (k == name) {
-                return String_Substring(p, eq + 1, String_Length(p) - eq - 1)
+        var out: string = ""
+        @c {
+            size_t nl = name ? strlen(name) : 0;
+            const char* s = raw;
+            for (;;) {
+                const char* e = strchr(s, ';');
+                if (!e) e = s + strlen(s);
+                const char* a = s;
+                while (a < e && (*a == ' ' || (*a >= '\t' && *a <= '\r'))) a++;
+                const char* b = e;
+                while (b > a && (b[-1] == ' ' || (b[-1] >= '\t' && b[-1] <= '\r'))) b--;
+                const char* eq = (const char*) memchr(a, '=', (size_t) (b - a));
+                if (eq && (size_t) (eq - a) == nl && (nl == 0 || memcmp(a, name, nl) == 0)) {
+                    size_t vl = (size_t) (b - eq - 1);
+                    if (vl > 0) {
+                        char* v = (char*) GC_MALLOC_ATOMIC(vl + 1);
+                        memcpy(v, eq + 1, vl);
+                        v[vl] = 0;
+                        out = v;
+                    }
+                    break;
+                }
+                if (!*e) break;
+                s = e + 1;
             }
         }
-        return ""
+        return out
     }
 
     // ── Internal parser helpers ────────────────────────────────────
 
     // Parse a urlencoded key=value&... string into a map.
+    // v0.38.3: walks the string in place instead of Split plus two
+    // Substring per pair (a list, a copy of each pair, a strlen of the
+    // pair per Substring); each key and value is copied once, and the
+    // map starts small like the constructor's. Same rules: empty pairs
+    // skipped, a pair without '=' maps to "", the first '=' splits,
+    // both sides url-decoded, a later duplicate key overwrites.
     public static Map<string, string> ParseQuery(string s) {
-        let out = new Map<string, string>()
-        if (String_Length(s) == 0) { return out }
-        let pairs: List<string> = String_Split(s, "&")
-        let pn: int = pairs.Count()
-        for i in 0..pn {
-            let p: string = pairs.Get(i)
-            if (String_Length(p) == 0) { continue }
-            let eq: int = String_IndexOf(p, "=")
-            if (eq < 0) {
-                out.Set(HttpRequest.UrlDecode(p), "")
-            } else {
-                let k: string = String_Substring(p, 0, eq)
-                let v: string = String_Substring(p, eq + 1, String_Length(p) - eq - 1)
-                out.Set(HttpRequest.UrlDecode(k), HttpRequest.UrlDecode(v))
+        var out: Map<string, string> = null
+        @c { out = amalgame_nh_small_map(4); }
+        let n: int = String_Length(s)
+        if (n == 0) { return out }
+        var pos: int = 0
+        while (pos < n) {
+            var amp: int = n
+            var eq: int = -1
+            var k: string = ""
+            var v: string = ""
+            @c {
+                const char* ap = strchr(s + pos, '&');
+                amp = ap ? (i64) (ap - s) : n;
+                const char* ep = (const char*) memchr(s + pos, '=', (size_t) (amp - pos));
+                eq = ep ? (i64) (ep - s) : -1;
+                i64 kEnd = eq >= 0 ? eq : amp;
+                if (kEnd > pos) {
+                    char* kb = (char*) GC_MALLOC_ATOMIC((size_t) (kEnd - pos) + 1);
+                    memcpy(kb, s + pos, (size_t) (kEnd - pos));
+                    kb[kEnd - pos] = 0;
+                    k = kb;
+                }
+                if (eq >= 0 && amp > eq + 1) {
+                    char* vb = (char*) GC_MALLOC_ATOMIC((size_t) (amp - eq - 1) + 1);
+                    memcpy(vb, s + eq + 1, (size_t) (amp - eq - 1));
+                    vb[amp - eq - 1] = 0;
+                    v = vb;
+                }
             }
+            if (amp > pos) {
+                if (eq < 0) {
+                    out.Set(HttpRequest.UrlDecode(k), "")
+                } else {
+                    out.Set(HttpRequest.UrlDecode(k), HttpRequest.UrlDecode(v))
+                }
+            }
+            pos = amp + 1
         }
         return out
     }
@@ -275,8 +322,10 @@ public class HttpRequest {
         // the first `?` in RawTarget.
         let qIdx: int = String_IndexOf(req.RawTarget, "?")
         if (qIdx >= 0) {
-            let q: string = String_Substring(req.RawTarget, qIdx + 1,
-                                              String_Length(req.RawTarget) - qIdx - 1)
+            // v0.38.3: the query is the tail of RawTarget, read in
+            // place (ParseQuery copies what it keeps) instead of copied.
+            var q: string = ""
+            @c { q = req->RawTarget + qIdx + 1; }
             req.Query = HttpRequest.ParseQuery(q)
         }
         // v0.12.2: percent-decode the path. The wire path is

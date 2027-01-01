@@ -282,6 +282,10 @@ same from code, `Http1.IsStopping()` tells whether it happened.
   (`-DAMALGAME_POOL_DRAIN_MS=...`); idle connections do not delay them.
   Before, a client that kept sending requests, or did not read its
   response, could hold `ServePool` with no limit.
+- **Several listeners** (v0.38.2). A stop closes all of them (up to 8
+  open at once). Before, one could be missed when another server of the
+  process returned during the stop, or when two servers were started at
+  the same moment from two threads.
 - **SO_REUSEPORT.** Listeners set SO_REUSEPORT (with SO_REUSEADDR) so
   that several listeners can share a port: Mosaic `ServeAsyncWorkers`
   (one process per core) and zero-downtime restarts rely on it. The

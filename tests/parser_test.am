@@ -90,6 +90,51 @@ public class Program {
             Console.WriteLine("[FAIL] cookie parsing")
         }
 
+        // v0.38.3: Cookie reads the header in one pass — same rules.
+        let ck = new HttpRequest()
+        ck.Headers.Set("cookie", " sessionid=abc ;session=x=y;\tflag; empty=;  t=dark \t;=anon; sessionid=second")
+        if (ck.Cookie("sessionid") == "abc" && ck.Cookie("session") == "x=y"
+            && ck.Cookie("t") == "dark" && ck.Cookie("empty") == ""
+            && ck.Cookie("flag") == "" && ck.Cookie("sess") == ""
+            && ck.Cookie("missing") == "" && ck.Cookie("") == "anon") {
+            Console.WriteLine("[PASS] cookie edge cases (trim, prefix, '=' in value, first match)")
+        } else {
+            Console.WriteLine("[FAIL] cookie edge cases: sessionid='" + ck.Cookie("sessionid") + "' session='" + ck.Cookie("session") + "' t='" + ck.Cookie("t") + "' anon='" + ck.Cookie("") + "'")
+        }
+        let nock = new HttpRequest()
+        if (nock.Cookie("sessionid") == "") {
+            Console.WriteLine("[PASS] cookie without a Cookie header")
+        } else {
+            Console.WriteLine("[FAIL] cookie without a Cookie header")
+        }
+
+        // v0.38.3: ParseQuery walks the string in place — same rules.
+        let pq: Map<string, string> = HttpRequest.ParseQuery("a=1&&b=&c&=z&d=x=y&a=2&e=%41+b&")
+        if (pq.Size() == 6 && pq.Get("a") == "2" && pq.Get("b") == "" && pq.Has("c")
+            && pq.Get("c") == "" && pq.Get("") == "z" && pq.Get("d") == "x=y"
+            && pq.Get("e") == "A b") {
+            Console.WriteLine("[PASS] ParseQuery edge cases (empty pairs, no '=', empty key, '=' in value, decode, last wins)")
+        } else {
+            Console.WriteLine("[FAIL] ParseQuery edge cases: size=" + String_FromInt(pq.Size()) + " a='" + pq.Get("a") + "' d='" + pq.Get("d") + "' e='" + pq.Get("e") + "'")
+        }
+        let raw4: string = "GET /list?size=20&page=7 HTTP/1.1" + crlf + "Host: x" + dcrlf
+        let req4: HttpRequest = HttpParser.ParseFull(raw4)
+        if (req4.Query.Get("size") == "20" && req4.Query.Get("page") == "7" && req4.Path == "/list") {
+            Console.WriteLine("[PASS] query string of the request target")
+        } else {
+            Console.WriteLine("[FAIL] query string of the request target")
+        }
+        var formBody: string = "k=v&"
+        for fi in 0..16 {
+            formBody = formBody + formBody
+        }
+        let big: Map<string, string> = HttpRequest.ParseQuery(formBody + "last=1")
+        if (big.Size() == 2 && big.Get("k") == "v" && big.Get("last") == "1") {
+            Console.WriteLine("[PASS] ParseQuery on 64 Ki pairs")
+        } else {
+            Console.WriteLine("[FAIL] ParseQuery on 64 Ki pairs")
+        }
+
         // ── HttpResponse rendering ────────────────────────────────
         let resp1: HttpResponse = HttpResponse.New()
             .Status(200)

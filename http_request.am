@@ -50,9 +50,15 @@ public class HttpRequest {
         this.Path        = ""
         this.RawTarget   = ""
         this.HttpVersion = ""
-        this.Headers     = new Map<string, string>()
-        // v0.33.0: small table — most requests carry no query string.
-        @c { self->Query = amalgame_nh_small_map(4); }
+        // v0.38.4: Headers (16 slots, as new Map) and Query (small table,
+        // v0.33.0 — most requests carry no query string) in one allocation.
+        @c {
+            AmalgameMap* hq[2];
+            static const int hqCaps[2] = { 16, 4 };
+            amalgame_nh_small_maps(hq, hqCaps, 2);
+            self->Headers = hq[0];
+            self->Query   = hq[1];
+        }
         this.Body        = ""
         this.RemoteAddr  = ""
         this.IsSecure    = false

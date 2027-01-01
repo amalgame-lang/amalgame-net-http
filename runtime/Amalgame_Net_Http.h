@@ -2919,6 +2919,24 @@ static inline int amalgame_h1_take_carry(AmalgameH1Conn* c, char** buf, int* cap
     return n;
 }
 
+/* v0.38.4: the strings of a request head (method, target, path,
+ * version, header names and values) are carved from one atomic block
+ * instead of one allocation each. A string then points inside the
+ * block, which the collector keeps alive through such a pointer only
+ * when it recognizes interior pointers (bdwgc's default); when that
+ * is off, every string gets its own allocation as before. Past the
+ * end of the block (never, the size is an upper bound) likewise. */
+typedef struct { char* p; char* end; } AmalgameH1Arena;
+
+static char* amalgame_h1_arena_take(AmalgameH1Arena* a, size_t n) {
+    if (a->p && (size_t)(a->end - a->p) >= n) {
+        char* r = a->p;
+        a->p += n;
+        return r;
+    }
+    return (char*) GC_MALLOC_ATOMIC(n);
+}
+
 static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
     /* v0.33.0: read into a 4 KiB buffer on the stack first and move to a
      * 64 KiB heap buffer only when the request line + headers do not fit.
@@ -3023,25 +3041,37 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
         return -1;
     }
 
-    c->method = (char*)GC_MALLOC_ATOMIC(meth_len + 1);
+    /* v0.38.4: one block for every string below. Upper bound: the
+     * request line needs meth + targ + path + vers + 4 bytes (path <=
+     * targ), and each field line, CRLF included, is longer than its
+     * name + value + 2. */
+    AmalgameH1Arena arena = { NULL, NULL };
+    if (GC_get_all_interior_pointers()) {
+        size_t need = (size_t) meth_len + 2 * (size_t) targ_len + (size_t) vers_len + 4
+                    + (size_t) (eoh - eol) + 1;
+        arena.p = (char*) GC_MALLOC_ATOMIC(need);
+        arena.end = arena.p ? arena.p + need : NULL;
+    }
+
+    c->method = amalgame_h1_arena_take(&arena, (size_t) meth_len + 1);
     memcpy(c->method, buf, meth_len);
     c->method[meth_len] = 0;
 
-    c->raw_target = (char*)GC_MALLOC_ATOMIC(targ_len + 1);
+    c->raw_target = amalgame_h1_arena_take(&arena, (size_t) targ_len + 1);
     memcpy(c->raw_target, sp1 + 1, targ_len);
     c->raw_target[targ_len] = 0;
 
     char* q = strchr(c->raw_target, '?');
     if (q) {
         int path_len = (int)(q - c->raw_target);
-        c->path = (char*)GC_MALLOC_ATOMIC(path_len + 1);
+        c->path = amalgame_h1_arena_take(&arena, (size_t) path_len + 1);
         memcpy(c->path, c->raw_target, path_len);
         c->path[path_len] = 0;
     } else {
         c->path = c->raw_target;
     }
 
-    c->version = (char*)GC_MALLOC_ATOMIC(vers_len + 1);
+    c->version = amalgame_h1_arena_take(&arena, (size_t) vers_len + 1);
     memcpy(c->version, sp2 + 1, vers_len);
     c->version[vers_len] = 0;
 
@@ -3074,14 +3104,14 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
             while (vp < eol2 && (*vp == ' ' || *vp == '\t')) vp++;
             int val_len = (int)(eol2 - vp);
 
-            char* name = (char*)GC_MALLOC_ATOMIC(name_len + 1);
+            char* name = amalgame_h1_arena_take(&arena, (size_t) name_len + 1);
             for (int i = 0; i < name_len; i++) {
                 char ch = line[i];
                 if (ch >= 'A' && ch <= 'Z') ch += 32;
                 name[i] = ch;
             }
             name[name_len] = 0;
-            char* val = (char*)GC_MALLOC_ATOMIC(val_len + 1);
+            char* val = amalgame_h1_arena_take(&arena, (size_t) val_len + 1);
             if (val_len > 0) memcpy(val, vp, val_len);
             val[val_len] = 0;
 
@@ -6593,15 +6623,64 @@ static inline i64 Amalgame_Net_Http_Wss_ServeMt(i64 port,
  * per map per request. The Map code is capacity-agnostic (it hashes
  * modulo `capacity` and doubles on load), so any cap >= 1 is valid. */
 #ifdef AMALGAME_COLLECTIONS_H  /* needs the Map runtime (always present in generated code) */
+/* v0.38.4: the Map and its first table in one allocation (two
+ * before). The table sits right after the struct; when the Map
+ * grows, the runtime allocates a new table and stops using this one
+ * (nothing frees or reallocates a Map table), so the block just
+ * keeps a few unused bytes for the life of the Map. */
 static AmalgameMap* amalgame_nh_small_map(int cap) {
     if (cap < 1) cap = 1;
-    AmalgameMap* m = (AmalgameMap*) GC_MALLOC(sizeof(AmalgameMap));
+    size_t tbl = sizeof(AmalgameMapEntry) * (size_t) cap;
+    AmalgameMap* m = (AmalgameMap*) GC_MALLOC(sizeof(AmalgameMap) + tbl);
     m->capacity   = cap;
     m->size       = 0;
     m->tombstones = 0;
-    m->entries    = (AmalgameMapEntry*) GC_MALLOC(sizeof(AmalgameMapEntry) * (size_t) cap);
-    memset(m->entries, 0, sizeof(AmalgameMapEntry) * (size_t) cap);
+    m->entries    = (AmalgameMapEntry*) (void*) (m + 1);
+    memset(m->entries, 0, tbl);
     return m;
+}
+
+/* v0.38.4: `n` small Maps (out[i] with caps[i] slots) in one
+ * allocation, for an object that always builds several (amalgame-web's
+ * WebContext). Each Map but the first is reached through a pointer
+ * inside the block, so this needs the collector to recognize interior
+ * pointers (bdwgc's default); when it does not, each Map is allocated
+ * on its own by amalgame_nh_small_map. */
+static void amalgame_nh_small_maps(AmalgameMap** out, const int* caps, int n) {
+    if (n <= 0) return;
+    if (!GC_get_all_interior_pointers()) {
+        for (int i = 0; i < n; i++) out[i] = amalgame_nh_small_map(caps[i]);
+        return;
+    }
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
+        int cap = caps[i] < 1 ? 1 : caps[i];
+        total += sizeof(AmalgameMap) + sizeof(AmalgameMapEntry) * (size_t) cap;
+    }
+    char* p = (char*) GC_MALLOC(total);
+    for (int i = 0; i < n; i++) {
+        int cap = caps[i] < 1 ? 1 : caps[i];
+        AmalgameMap* m = (AmalgameMap*) (void*) p;
+        m->capacity   = cap;
+        m->size       = 0;
+        m->tombstones = 0;
+        m->entries    = (AmalgameMapEntry*) (void*) (m + 1);
+        memset(m->entries, 0, sizeof(AmalgameMapEntry) * (size_t) cap);
+        out[i] = m;
+        p += sizeof(AmalgameMap) + sizeof(AmalgameMapEntry) * (size_t) cap;
+    }
+}
+
+/* v0.38.4: an empty List with room for `cap` items, in one allocation
+ * (AmalgameList_newWithCapacity makes two). Same layout and growth:
+ * past `cap`, AmalgameList_add allocates a new array as usual. */
+static AmalgameList* amalgame_nh_small_list(int cap) {
+    if (cap < 1) cap = 1;
+    AmalgameList* l = (AmalgameList*) GC_MALLOC(sizeof(AmalgameList) + sizeof(void*) * (size_t) cap);
+    l->capacity = cap;
+    l->size     = 0;
+    l->data     = (void**) (void*) (l + 1);
+    return l;
 }
 
 /* amalgame_nh_header_block(headers, default_ct): the "Name: Value\r\n"

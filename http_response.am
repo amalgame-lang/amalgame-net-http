@@ -52,7 +52,7 @@ public class HttpResponse {
         this.BodyText   = ""
         this.FilePath   = ""
         // v0.33.0: 8-slot list — text responses never fill it.
-        @c { self->BodyBytes = AmalgameList_newWithCapacity(8); }
+        @c { self->BodyBytes = amalgame_nh_small_list(8); }   // v0.38.4: one allocation
         this.HasBytes   = false
         this.RangeOff   = 0
         this.RangeLen   = 0
@@ -97,21 +97,15 @@ public class HttpResponse {
         return this
     }
 
-    // True if `s` contains a CR or LF byte. Bytes-as-string traversal
-    // — String_CharAt1 yields a 1-char string. CR isn't an escape in
-    // AM string literals, so build it from byte 13 explicitly.
+    // True if `s` contains a CR or LF byte.
+    // v0.38.4: one strpbrk over the bytes. It built CR and LF with
+    // String_FromByte (two allocations per Header call) and read the
+    // value one String_CharAt1 at a time. CR and LF are ASCII and never
+    // occur inside a UTF-8 multi-byte sequence, so the answer is the same.
     private static bool HeaderValueHasControl(string s) {
-        let cr: string = String_FromByte(13)
-        let lf: string = String_FromByte(10)
-        let n: int = String_Length(s)
-        var i: int = 0
-        while (i < n) {
-            let c: string = String_CharAt1(s, i)
-            if (c == cr) { return true }
-            if (c == lf) { return true }
-            i = i + 1
-        }
-        return false
+        var found: bool = false
+        @c { found = s && strpbrk(s, "\r\n") != NULL; }
+        return found
     }
 
     public HttpResponse Text(string s) {

@@ -275,6 +275,13 @@ same from code, `Http1.IsStopping()` tells whether it happened.
   (refuse new work, finish or close what is in progress), then calls
   `Http1.RequestShutdown()`, which stops all servers. A second signal
   stops at once. amalgame-ev-ocpp's CSMS uses it.
+- **Time to stop** (v0.38.1). Once stopping, keep-alive connections end
+  after the request in progress, which is answered with
+  `Connection: close`. `Http1.ServePool` and `HttpsH1Server.ServePool`
+  return as soon as no request is inside its handler, at most 5 s later
+  (`-DAMALGAME_POOL_DRAIN_MS=...`); idle connections do not delay them.
+  Before, a client that kept sending requests, or did not read its
+  response, could hold `ServePool` with no limit.
 - **SO_REUSEPORT.** Listeners set SO_REUSEPORT (with SO_REUSEADDR) so
   that several listeners can share a port: Mosaic `ServeAsyncWorkers`
   (one process per core) and zero-downtime restarts rely on it. The

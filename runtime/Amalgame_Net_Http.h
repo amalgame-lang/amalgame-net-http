@@ -6737,6 +6737,51 @@ static AmalgameList* amalgame_nh_small_list(int cap) {
     return l;
 }
 
+/* v0.38.6: an object of `objsz` bytes (0: none), a small Map and a
+ * small List in one allocation, for an object that always builds both
+ * (HttpResponse: its Headers and its BodyBytes). Returns the object,
+ * zeroed, at the start of the block (NULL when objsz is 0). The Map
+ * and the List are reached through pointers inside the block, so this
+ * needs the collector to recognize interior pointers (bdwgc's
+ * default); when it does not, each part is allocated on its own.
+ * Growth works as for amalgame_nh_small_map / amalgame_nh_small_list:
+ * a new table or array, this one left unused. */
+static void* amalgame_nh_obj_map_list(size_t objsz,
+                                      AmalgameMap** mout, int mcap,
+                                      AmalgameList** lout, int lcap) {
+    if (mcap < 1) mcap = 1;
+    if (lcap < 1) lcap = 1;
+    if (!GC_get_all_interior_pointers()) {
+        void* o = objsz ? GC_MALLOC(objsz) : NULL;
+        *mout = amalgame_nh_small_map(mcap);
+        *lout = amalgame_nh_small_list(lcap);
+        return o;
+    }
+    size_t osz  = (objsz + 15) & ~(size_t) 15;
+    size_t mtbl = sizeof(AmalgameMapEntry) * (size_t) mcap;
+    size_t msz  = (sizeof(AmalgameMap) + mtbl + 15) & ~(size_t) 15;
+    char* p = (char*) GC_MALLOC(osz + msz + sizeof(AmalgameList) + sizeof(void*) * (size_t) lcap);
+    AmalgameMap* m = (AmalgameMap*) (void*) (p + osz);
+    m->capacity   = mcap;
+    m->size       = 0;
+    m->tombstones = 0;
+    m->entries    = (AmalgameMapEntry*) (void*) (m + 1);
+    memset(m->entries, 0, mtbl);
+    AmalgameList* l = (AmalgameList*) (void*) (p + osz + msz);
+    l->capacity = lcap;
+    l->size     = 0;
+    l->data     = (void**) (void*) (l + 1);
+    *mout = m;
+    *lout = l;
+    return objsz ? (void*) p : NULL;
+}
+
+/* v0.38.6: the same without an object. */
+static void amalgame_nh_small_map_list(AmalgameMap** mout, int mcap,
+                                       AmalgameList** lout, int lcap) {
+    (void) amalgame_nh_obj_map_list(0, mout, mcap, lout, lcap);
+}
+
 /* amalgame_nh_header_block(headers, default_ct): the "Name: Value\r\n"
  * block for a response, in one allocation. Same output as the former
  * pure-AM loop: optional default Content-Type line first (only when

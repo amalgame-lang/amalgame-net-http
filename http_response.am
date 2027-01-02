@@ -47,19 +47,45 @@ public class HttpResponse {
     public HttpResponse() {
         this.StatusCode = 200
         // v0.33.0: small table — responses set a handful of headers
-        // (the map still grows on demand).
-        @c { self->Headers = amalgame_nh_small_map(8); }
+        // (the map still grows on demand) — and an 8-slot body list,
+        // which text responses never fill. v0.38.6: both in one
+        // allocation (two before, three in v0.38.3).
+        @c { amalgame_nh_small_map_list(&self->Headers, 8, &self->BodyBytes, 8); }
         this.BodyText   = ""
         this.FilePath   = ""
-        // v0.33.0: 8-slot list — text responses never fill it.
-        @c { self->BodyBytes = amalgame_nh_small_list(8); }   // v0.38.4: one allocation
         this.HasBytes   = false
         this.RangeOff   = 0
         this.RangeLen   = 0
         this.HasRange   = false
     }
 
-    public static HttpResponse New() { return new HttpResponse() }
+    // v0.38.6: the response, its header table and its body list in one
+    // allocation (the constructor makes two: the object, then the
+    // table and the list). Same fields as the constructor's: keep the
+    // two in step. HttpResponse has no vtable pointer (no subclass
+    // overrides a method); the assertion below fails the build if one
+    // ever takes the first slot, so this allocation is revisited then.
+    public static HttpResponse New() {
+        var r: HttpResponse = null
+        @c {
+            _Static_assert(offsetof(Amalgame_Net_Http_HttpResponse, StatusCode) == 0,
+                           "HttpResponse.New allocates by hand: revisit it");
+            AmalgameMap* h = NULL;
+            AmalgameList* b = NULL;
+            r = (Amalgame_Net_Http_HttpResponse*) amalgame_nh_obj_map_list(
+                    sizeof(Amalgame_Net_Http_HttpResponse), &h, 8, &b, 8);
+            r->Headers   = h;
+            r->BodyBytes = b;
+        }
+        r.StatusCode = 200
+        r.BodyText   = ""
+        r.FilePath   = ""
+        r.HasBytes   = false
+        r.RangeOff   = 0
+        r.RangeLen   = 0
+        r.HasRange   = false
+        return r
+    }
 
     public HttpResponse Status(int code) {
         this.StatusCode = code

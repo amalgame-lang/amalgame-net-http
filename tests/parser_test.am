@@ -347,6 +347,40 @@ public class Program {
             Console.WriteLine("[FAIL] request / response tables lost entries while growing")
         }
 
+        // v0.38.6: the response header table and body list share one
+        // block; both grow out of it, interleaved, across collections.
+        var bodyOk: bool = true
+        for br in 0..10 {
+            // even rounds: HttpResponse.New() (object in the block too)
+            var bp: HttpResponse = HttpResponse.New()
+            if (br % 2 == 1) { bp = new HttpResponse() }
+            for bi in 0..40 {
+                bp.Header("X-B" + String_FromInt(bi), "b" + String_FromInt(bi))
+                bp.BodyBytes.Add(bi + br)
+                @c { GC_gcollect(); }
+            }
+            if (bp.Headers.Size() != 40 || bp.BodyBytes.Count() != 40) { bodyOk = false }
+            for bj in 0..40 {
+                if (bp.BodyBytes.Get(bj) != bj + br) { bodyOk = false }
+                if (bp.Headers.Get("X-B" + String_FromInt(bj)) != "b" + String_FromInt(bj)) { bodyOk = false }
+            }
+        }
+        if (bodyOk) {
+            Console.WriteLine("[PASS] response headers and body list grow out of their shared block")
+        } else {
+            Console.WriteLine("[FAIL] response headers / body list lost entries while growing")
+        }
+        let dn = HttpResponse.New()
+        let dc = new HttpResponse()
+        if (dn.StatusCode == dc.StatusCode && dn.BodyText == dc.BodyText && dn.FilePath == dc.FilePath
+            && dn.HasBytes == dc.HasBytes && dn.HasRange == dc.HasRange && dn.RangeOff == dc.RangeOff
+            && dn.RangeLen == dc.RangeLen && dn.Headers.Size() == 0 && dn.BodyBytes.Count() == 0
+            && dn.Render() == dc.Render()) {
+            Console.WriteLine("[PASS] HttpResponse.New() starts like the constructor")
+        } else {
+            Console.WriteLine("[FAIL] HttpResponse.New() differs from the constructor")
+        }
+
         Console.WriteLine("done")
     }
 }

@@ -535,6 +535,23 @@ else
     exit 1
 fi
 
+# ── v0.38.5: file responses streamed in slices + Expect: 100-continue ──
+echo -e "\n── HTTP/1.1 file responses and 100-continue (h1_file_test.c) ──"
+cc_quiet 8 gcc -O2 -Iruntime -I"$RUNTIME_DIR" -I"$ASYNC_RUNTIME_DIR" -I"$TLS_RUNTIME_DIR" \
+    tests/h1_file_test.c -lgc -lssl -lcrypto -lpthread -o "$BUILD_DIR/h1_file_test"
+if [ ! -x "$BUILD_DIR/h1_file_test" ]; then
+    echo -e "${RED}FAIL${NC} (h1 file test build)"
+    exit 1
+fi
+HF_OUT=$("$BUILD_DIR/h1_file_test")
+echo "$HF_OUT"
+if echo "$HF_OUT" | grep -q "^PASS$"; then
+    echo -e "${GREEN}PASS${NC} (RespondFile / RespondFileRange streamed in slices, empty-file range, interim 100 Continue)"
+else
+    echo -e "${RED}FAIL${NC} (h1 file responses / 100-continue)"
+    exit 1
+fi
+
 # ── v0.34.1: HTTP/1.1 pipelining over real TCP / TLS (issue #29) ──
 echo -e "\n── HTTP/1.1 pipelining e2e (h1_pipelining_test.c) ──"
 cc_quiet 8 gcc -O2 -Iruntime -I"$RUNTIME_DIR" -I"$ASYNC_RUNTIME_DIR" -I"$TLS_RUNTIME_DIR" \

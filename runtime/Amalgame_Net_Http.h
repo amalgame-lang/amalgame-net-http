@@ -3135,6 +3135,22 @@ static int amalgame_h1_parse_request(AmalgameH1Conn* c) {
     }
     if (content_length < 0) return -1;
 
+    /* v0.38.5: "Expect: 100-continue" (RFC 9110 §10.1.1). A client that
+     * sends it waits for an interim "100 Continue" before the body; with
+     * no answer, curl and others stall about one second per request, so
+     * every uploaded file cost a second. Sent only when body bytes are
+     * still expected, on HTTP/1.1. */
+    if (content_length > 0 && total - (headers_len + 4) < content_length
+        && c->version && strcmp(c->version, "HTTP/1.1") == 0) {
+        for (int i = 0; i < c->header_count; i++) {
+            if (strcmp(c->headers[i].name, "expect") == 0) {
+                if (strcasecmp(c->headers[i].value, "100-continue") == 0)
+                    amalgame_h1_send_all(c, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+                break;
+            }
+        }
+    }
+
     /* ── Large-body spooling (v0.28.0) ─────────────────────────────
      * When SetBodySpoolThreshold(n>0) is set and Content-Length >= n,
      * stream the body straight to a temp file in the spool dir instead
@@ -3710,25 +3726,67 @@ static inline void Amalgame_Net_Http_H1Conn_RespondBytesFull(AmalgameH1Conn* c,
     c->response_sent = 1;
 }
 
+/* v0.38.5: a file body is sent from disk in slices of
+ * AMALGAME_H1_FILE_CHUNK bytes. Until v0.38.4 the whole file (or the
+ * whole range) was read into one GC buffer first: a 2 GB video cost
+ * 2 GB of heap per request, several clients at once exhausted memory,
+ * and the collector ran (stopping every thread) far more often. The
+ * slice buffer is malloc'd, not GC'd, and freed at once. */
+#ifndef AMALGAME_H1_FILE_CHUNK
+#define AMALGAME_H1_FILE_CHUNK (256 * 1024)
+#endif
+#ifdef _WIN32
+typedef __int64 amalgame_h1_off;
+#define amalgame_h1_fseek(f, o, w) _fseeki64((f), (o), (w))
+#define amalgame_h1_ftell(f)       _ftelli64(f)
+#else
+typedef off_t amalgame_h1_off;
+#define amalgame_h1_fseek(f, o, w) fseeko((f), (o), (w))
+#define amalgame_h1_ftell(f)       ftello(f)
+#endif
+static inline int amalgame_h1_send_file_slice(AmalgameH1Conn* c, FILE* f, i64 n) {
+    if (n <= 0) return 0;
+    char* buf = (char*) malloc(AMALGAME_H1_FILE_CHUNK);
+    if (!buf) return -1;
+    int rc = 0;
+    while (n > 0) {
+        size_t want = n > (i64) AMALGAME_H1_FILE_CHUNK ? (size_t) AMALGAME_H1_FILE_CHUNK : (size_t) n;
+        size_t got = fread(buf, 1, want, f);
+        if (got == 0) { rc = -1; break; }          /* file shrank under us */
+        if (amalgame_h1_send_all(c, buf, got) != 0) { rc = -1; break; }
+        n -= (i64) got;
+    }
+    free(buf);
+    return rc;
+}
+
 static inline i64 Amalgame_Net_Http_H1Conn_RespondFile(AmalgameH1Conn* c,
                                                        i64 status,
                                                        code_string ct,
                                                        code_string path) {
-    if (!c || !path) return -1;
+    if (!c || c->fd < 0 || c->response_sent || !path) return -1;
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-    long sz = ftell(f);
-    if (sz < 0) { fclose(f); return -1; }
-    rewind(f);
-    char* buf = (char*) GC_MALLOC_ATOMIC((size_t) sz + 1);
-    if (!buf) { fclose(f); return -1; }
-    size_t got = fread(buf, 1, (size_t) sz, f);
+    if (amalgame_h1_fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    amalgame_h1_off sz = amalgame_h1_ftell(f);
+    if (sz < 0 || amalgame_h1_fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    const char* reason = amalgame_h1_reason_phrase(status);
+    const char* ctype = (ct && ct[0]) ? ct : "application/octet-stream";
+    const char* conn_hdr = (c->keep_alive && !amalgame_net_http_stopping) ? "keep-alive" : "close";
+    char header[1024];
+    int header_len = snprintf(header, sizeof(header),
+        "HTTP/1.1 %lld %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %lld\r\n"
+        "Connection: %s\r\n"
+        "\r\n",
+        (long long)status, reason, ctype, (long long) sz, conn_hdr);
+    int rc = -1;
+    if (header_len > 0 && header_len < (int) sizeof(header)
+        && amalgame_h1_send_all(c, header, (size_t)header_len) == 0)
+        rc = amalgame_h1_send_file_slice(c, f, (i64) sz);
     fclose(f);
-    if (got != (size_t) sz) return -1;
-    buf[got] = 0;  /* defensive — NUL after payload so a stray strlen
-                    * on the buffer stops at sz, not past the heap end */
-    int rc = amalgame_h1_send_response(c, status, ct, buf, (size_t) sz);
+    c->response_sent = 1;
     return rc == 0 ? 0 : -1;
 }
 
@@ -3743,19 +3801,14 @@ static inline i64 Amalgame_Net_Http_H1Conn_RespondFileRange(AmalgameH1Conn* c,
     if (!c || c->fd < 0 || c->response_sent || !path) return -1;
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
-    long sz = ftell(f);
+    if (amalgame_h1_fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    amalgame_h1_off sz = amalgame_h1_ftell(f);
     if (sz < 0) { fclose(f); return -1; }
-    if (off < 0 || off >= (i64) sz) { fclose(f); return -2; }
+    /* v0.38.5: an empty file can still be sent whole (off 0, status 200). */
+    if (off < 0 || off > (i64) sz || (off == (i64) sz && sz > 0)) { fclose(f); return -2; }
     i64 maxlen = (i64) sz - off;
     i64 n = (len > 0 && len < maxlen) ? len : maxlen;
-    if (fseek(f, (long) off, SEEK_SET) != 0) { fclose(f); return -1; }
-    char* buf = (char*) GC_MALLOC_ATOMIC((size_t) n + 1);
-    if (!buf) { fclose(f); return -1; }
-    size_t got = fread(buf, 1, (size_t) n, f);
-    fclose(f);
-    if (got != (size_t) n) return -1;
-    buf[got] = 0;
+    if (amalgame_h1_fseek(f, (amalgame_h1_off) off, SEEK_SET) != 0) { fclose(f); return -1; }
     const char* reason = amalgame_h1_reason_phrase(status);
     const char* conn_hdr = (c->keep_alive && !amalgame_net_http_stopping) ? "keep-alive" : "close";
     char start[256];
@@ -3764,15 +3817,16 @@ static inline i64 Amalgame_Net_Http_H1Conn_RespondFileRange(AmalgameH1Conn* c,
         "Content-Length: %lld\r\n"
         "Connection: %s\r\n",
         (long long)status, reason, (long long) n, conn_hdr);
-    if (start_len <= 0 || start_len >= (int)sizeof(start)) { c->response_sent = 1; return -1; }
-    if (amalgame_h1_send_all(c, start, (size_t)start_len) != 0) { c->response_sent = 1; return -1; }
+    if (start_len <= 0 || start_len >= (int)sizeof(start)) { fclose(f); c->response_sent = 1; return -1; }
+    if (amalgame_h1_send_all(c, start, (size_t)start_len) != 0) { fclose(f); c->response_sent = 1; return -1; }
     if (headers_block && headers_block[0]) {
-        if (amalgame_h1_send_all(c, headers_block, strlen(headers_block)) != 0) { c->response_sent = 1; return -1; }
+        if (amalgame_h1_send_all(c, headers_block, strlen(headers_block)) != 0) { fclose(f); c->response_sent = 1; return -1; }
     }
-    if (amalgame_h1_send_all(c, "\r\n", 2) != 0) { c->response_sent = 1; return -1; }
-    if (n > 0) { amalgame_h1_send_all(c, buf, (size_t) n); }
+    if (amalgame_h1_send_all(c, "\r\n", 2) != 0) { fclose(f); c->response_sent = 1; return -1; }
+    int rc = amalgame_h1_send_file_slice(c, f, n);
+    fclose(f);
     c->response_sent = 1;
-    return 0;
+    return rc == 0 ? 0 : -1;
 }
 
 static inline void Amalgame_Net_Http_H1Conn_Close(AmalgameH1Conn* c) {

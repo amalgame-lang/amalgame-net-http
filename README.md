@@ -46,6 +46,14 @@ public class Program {
 }
 ```
 
+**Files** (v0.38.5): `HttpResponse.New().File(path)` and
+`.FileRange(path, off, len)` stream the file from disk in 256 KiB slices
+(`AMALGAME_H1_FILE_CHUNK`), so serving a large video costs a fixed buffer,
+not its size in memory. `FileRange` takes its status and extra headers
+(`Content-Range`, `ETag`, …) from the response; `len <= 0` means to the end
+of the file. A client that sends `Expect: 100-continue` gets the interim
+`100 Continue` before it uploads the body.
+
 ### HTTPS server (HTTP/1.1 over TLS, since v0.10.0)
 
 ```amalgame

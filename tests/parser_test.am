@@ -324,6 +324,29 @@ public class Program {
             Console.WriteLine("[FAIL] UrlDecode / DeChunk on large input")
         }
 
+        // v0.38.4: request / response tables and the body list start in
+        // one block with their object; past that capacity they grow as
+        // before, and survive collections.
+        let gr = new HttpRequest()
+        let gp = HttpResponse.New()
+        for gi in 0..40 {
+            gr.Headers.Set("h" + String_FromInt(gi), "v" + String_FromInt(gi))
+            gr.Query.Set("q" + String_FromInt(gi), "w" + String_FromInt(gi))
+            gp.Header("X-H" + String_FromInt(gi), "r" + String_FromInt(gi))
+            @c { GC_gcollect(); }
+        }
+        var grow: bool = gr.Headers.Size() == 40 && gr.Query.Size() == 40 && gp.Headers.Size() == 40
+        for gj in 0..40 {
+            if (gr.Headers.Get("h" + String_FromInt(gj)) != "v" + String_FromInt(gj)) { grow = false }
+            if (gr.Query.Get("q" + String_FromInt(gj)) != "w" + String_FromInt(gj)) { grow = false }
+            if (gp.Headers.Get("X-H" + String_FromInt(gj)) != "r" + String_FromInt(gj)) { grow = false }
+        }
+        if (grow) {
+            Console.WriteLine("[PASS] request / response tables grow past their first block")
+        } else {
+            Console.WriteLine("[FAIL] request / response tables lost entries while growing")
+        }
+
         Console.WriteLine("done")
     }
 }
